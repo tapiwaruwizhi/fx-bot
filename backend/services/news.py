@@ -5,6 +5,7 @@ simple lexicon-based sentiment score. Real sentiment (LLM / VADER / FinBERT)
 can drop in later behind the same interface.
 """
 from __future__ import annotations
+import asyncio
 import hashlib
 import re
 from datetime import datetime, timezone
@@ -85,10 +86,10 @@ def _make_id(url: str) -> str:
 
 async def _fetch_feed(client: httpx.AsyncClient, url: str) -> List[NewsItem]:
     try:
-        r = await client.get(url, timeout=15.0, follow_redirects=True)
+        r = await client.get(url, timeout=10.0, follow_redirects=True)
         r.raise_for_status()
     except Exception as e:
-        print(f"[news] {url} failed: {e}")
+        print(f"[news] {url} failed: {type(e).__name__} {e}")
         return []
 
     parsed = feedparser.parse(r.text)
@@ -131,9 +132,8 @@ def _parse_time(entry) -> datetime:
 async def fetch_all_news() -> List[NewsItem]:
     """Fetch every configured feed in parallel, dedupe by URL, newest first."""
     async with httpx.AsyncClient(headers={"User-Agent": "fx-bot/0.1"}) as client:
-        results: List[NewsItem] = []
-        for feed in settings.news_feeds:
-            results.extend(await _fetch_feed(client, feed))
+        batches = await asyncio.gather(*(_fetch_feed(client, feed) for feed in settings.news_feeds))
+    results: List[NewsItem] = [item for batch in batches for item in batch]
 
     seen = set()
     unique: List[NewsItem] = []

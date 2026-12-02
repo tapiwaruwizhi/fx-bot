@@ -23,13 +23,21 @@ class Settings(BaseSettings):
         "EURGBP",
     ]
 
-    # News sources (RSS)
+    # News sources (RSS). Fastest first; checked 2026-12-02 (DailyFX is gone,
+    # investing.com news_285 and fxstreet /rss/news were slow or flaky).
     news_feeds: List[str] = [
-        "https://www.investing.com/rss/news_1.rss",              # forex news
-        "https://www.investing.com/rss/news_285.rss",            # forex analysis
-        "https://www.fxstreet.com/rss/news",                     # FXStreet
-        "https://www.dailyfx.com/feeds/market-news",             # DailyFX
-        "https://www.forexlive.com/feed/news",                   # ForexLive
+        "https://www.fxstreet.com/rss",                          # FXStreet, all news (~3-5 min apart)
+        "https://www.actionforex.com/feed/",                     # ActionForex (~8 min apart)
+        "https://investinglive.com/feed",                        # InvestingLive (was ForexLive)
+        "https://www.investing.com/rss/news_1.rss",              # Investing.com forex news
+        # Google News search: headlines from many outlets, past hour only
+        "https://news.google.com/rss/search?q=forex+OR+%22central+bank%22+OR+%22rate+decision%22"
+        "+OR+%22dollar+index%22+OR+EUR%2FUSD+OR+USD%2FJPY+OR+GBP%2FUSD+when:1h"
+        "&hl=en-US&gl=US&ceid=US:en",
+        # Central banks: rare, but the most market-moving
+        "https://www.federalreserve.gov/feeds/press_all.xml",
+        "https://www.ecb.europa.eu/rss/press.html",
+        "https://www.bankofengland.co.uk/rss/news",
     ]
 
     # Refresh cadence (seconds)
