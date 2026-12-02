@@ -116,10 +116,13 @@ cd backend
 .venv\Scripts\python.exe backtest.py                              # all strategies, default grids
 .venv\Scripts\python.exe backtest.py --strategies trend,meanrev --timeframes H1,H4
 .venv\Scripts\python.exe backtest.py --offline --keep-spikes      # raw data, no bad-tick repair
+.venv\Scripts\python.exe backtest.py --offline --walk-forward 4   # + out-of-sample check
 .venv\Scripts\python.exe backtest.py --help
 ```
 
 Results print as a table (sorted by profit; `<-` marks your current `.env` settings) and are saved to `backend\backtests\`. Trust a setting only if `profit_factor` is above about 1.2 with 100+ trades and both `1st_half` and `2nd_half` are positive.
+
+`--walk-forward N` checks whether picking the best setting actually works, rather than being luck. The test period is cut into N+1 equal chunks; for each of the last N chunks it picks the most profitable setting on all the data *before* that chunk, then scores it on the chunk, which it hasn't seen. It does this per strategy, across all strategies (`ALL`), and for your current `.env` setting held fixed. The `oos_` (out-of-sample) columns are the honest numbers; they are saved to `*_walkforward.csv`. A strategy worth trading should have `oos_profit_factor` above about 1.2 and most folds positive.
 
 Data caveats the backtest handles and reports:
 - **Sparse history**: MT5 often holds about one bar per day for older dates. That part is dropped, so the tested period can be shorter than `--days`. To get more, open the chart in MT5 and scroll back (Home key).

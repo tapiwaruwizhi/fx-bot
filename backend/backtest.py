@@ -277,6 +277,67 @@ def metrics(trades: list[dict], start: datetime, end: datetime) -> dict:
     }
 
 
+# --- walk-forward ---------------------------------------------------------------
+
+def _window(trades: list[dict], a: pd.Timestamp, b: pd.Timestamp) -> list[dict]:
+    """Trades opened in [a, b). A trade belongs to the window it was opened in."""
+    return [t for t in trades if a <= t["opened"] < b]
+
+
+def _score(trades: list[dict]) -> tuple[int, float, float]:
+    """(trades, net profit, profit factor)."""
+    if not trades:
+        return 0, 0.0, 0.0
+    profits = np.array([t["profit"] for t in trades])
+    loss = -profits[profits < 0].sum()
+    pf = profits[profits > 0].sum() / loss if loss else float("inf")
+    return len(trades), float(profits.sum()), float(pf)
+
+
+def walk_forward(runs: list[dict], all_trades: dict, folds: int, min_trades: int, current) -> pd.DataFrame:
+    """Anchored walk-forward. The common test period is cut into folds+1 equal
+    chunks. For fold k, every setting is ranked on chunks 0..k-1 (in-sample)
+    and the best one is then judged on chunk k, which it has not seen
+    (out-of-sample). Repeated per strategy and across all strategies.
+
+    Each setting is simulated once over the whole period, so indicators and
+    open positions carry across chunk edges just as they would live."""
+    start = max(r["start"] for r in runs)  # timeframes cover different spans; use the overlap
+    end = min(r["end"] for r in runs)
+    edges = [start + (end - start) * j / (folds + 1) for j in range(folds + 2)]
+    groups = {"ALL": runs, **{s: [r for r in runs if r["strategy"] == s]
+                               for s in dict.fromkeys(r["strategy"] for r in runs)}}
+    cur = [r for r in runs if r["_key"] == current]
+    if cur:
+        groups["CURRENT (fixed)"] = cur
+
+    rows = []
+    for label, group in groups.items():
+        oos, picks = [], []
+        for k in range(1, folds + 1):
+            best, best_net = None, -float("inf")
+            for r in group:
+                n, net, _ = _score(_window(all_trades[r["_key"]], edges[0], edges[k]))
+                if n >= min_trades * k and net > best_net:
+                    best, best_net = r, net
+            if best is None:
+                picks.append("-")
+                continue
+            test = _window(all_trades[best["_key"]], edges[k], edges[k + 1])
+            oos += test
+            picks.append(f"{best['timeframe']} {best['settings']}  "
+                         f"in {best_net:+.0f} / out {_score(test)[1]:+.0f}")
+        n, net, pf = _score(oos)
+        fold_nets = [_score(_window(oos, edges[k], edges[k + 1]))[1] for k in range(1, folds + 1)]
+        rows.append({"selector": label, "oos_trades": n, "oos_profit_factor": round(pf, 2),
+                     "oos_net_profit": round(net, 2),
+                     "folds_positive": f"{sum(x > 0 for x in fold_nets)}/{folds}",
+                     "picks": picks})
+    table = pd.DataFrame(rows)
+    table.attrs["edges"] = edges
+    return table
+
+
 # --- command line -------------------------------------------------------------
 
 def parse_pairs_of_numbers(text: str) -> list[tuple[float, float]]:
@@ -327,6 +388,10 @@ def main() -> None:
     ap.add_argument("--offline", action="store_true", help="use cached data in backend/data/, no MT5")
     ap.add_argument("--keep-sparse", action="store_true", help="don't drop sparse old history (not advised)")
     ap.add_argument("--keep-spikes", action="store_true", help="don't repair bad ticks in the price data")
+    ap.add_argument("--walk-forward", type=int, default=0, metavar="FOLDS",
+                    help="also run an anchored walk-forward with this many out-of-sample folds (e.g. 4)")
+    ap.add_argument("--wf-min-trades", type=int, default=20,
+                    help="walk-forward: a setting needs this many in-sample trades per chunk to be picked")
     args = ap.parse_args()
 
     pairs = [x.strip().upper() for x in args.pairs.split(",") if x.strip()]
@@ -371,16 +436,23 @@ def main() -> None:
                 all_trades[(tf, p)] = trades
                 rows.append({"strategy": name, "timeframe": tf, "settings": p.label(),
                              "now": "<-" if (tf, p) == current else "", "_key": (tf, p),
+                             "_start": pd.Timestamp(start), "_end": pd.Timestamp(end),
                              "days": (end - start).days, **metrics(trades, start, end)})
 
     table = pd.DataFrame(rows).sort_values("net_profit", ascending=False, na_position="last")
     OUT_DIR.mkdir(exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     best_key = table.iloc[0]["_key"]
     for name, key in (("best", best_key), ("current", current)):
         if all_trades.get(key):
             pd.DataFrame(all_trades[key]).to_csv(OUT_DIR / f"{stamp}_trades_{name}.csv", index=False)
-    table = table.drop(columns="_key")
+    wf = None
+    if args.walk_forward > 0:
+        runs = [{"strategy": r["strategy"], "timeframe": r["timeframe"], "settings": r["settings"],
+                 "_key": r["_key"], "start": r["_start"], "end": r["_end"]} for r in rows]
+        wf = walk_forward(runs, all_trades, args.walk_forward, args.wf_min_trades, current)
+        wf.drop(columns="picks").to_csv(OUT_DIR / f"{stamp}_walkforward.csv", index=False)
+    table = table.drop(columns=["_key", "_start", "_end"])
     table.to_csv(OUT_DIR / f"{stamp}_summary.csv", index=False)
 
     pd.set_option("display.width", 250)
@@ -391,6 +463,19 @@ def main() -> None:
     print(f"\nSaved to {OUT_DIR / (stamp + '_summary.csv')} (+ trade lists for the best and current settings)")
     print("Trust a setting only if profit_factor is above ~1.2 with 100+ trades and BOTH halves are "
           "positive.\nThe best row of a sweep is usually partly luck.")
+
+    if wf is not None:
+        edges = wf.attrs["edges"]
+        print(f"\nWalk-forward, {args.walk_forward} folds over {edges[0]:%d %b %Y} to {edges[-1]:%d %b %Y}. "
+              f"Each fold picks the best setting by profit on everything before it, then trades it blind:\n")
+        print(wf.drop(columns="picks").to_string(index=False))
+        for _, r in wf.iterrows():
+            print(f"\n  {r['selector']}:")
+            for k, pick in enumerate(r["picks"], 1):
+                print(f"    fold {k} ({edges[k]:%d %b} to {edges[k + 1]:%d %b}): {pick}")
+        print("\nThe oos_ numbers are the honest ones: no setting was chosen using the data it is scored on. "
+              "If a selector's oos_profit_factor\nis well below its in-sample results, the sweep's winner was "
+              "mostly luck. 'CURRENT (fixed)' is your .env setting with no re-picking.")
 
 
 if __name__ == "__main__":
