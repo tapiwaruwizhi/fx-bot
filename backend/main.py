@@ -10,6 +10,7 @@ GET  /api/calendar        — economic calendar
 GET  /api/snapshot        — everything in one call (used by dashboard on load)
 GET  /api/account         — MT5 account, open positions, recent auto-trades
 GET  /api/stats?days=30    — results of the bot's closed demo trades
+GET  /api/sentiment       — news sentiment per currency and pair, upcoming high-impact events
 WS   /ws                  — pushes snapshots as they refresh
 """
 from __future__ import annotations
@@ -26,9 +27,10 @@ from config import settings
 from models import DashboardSnapshot, NewsItem, PriceTick, Signal, CalendarEvent
 from services.news import fetch_all_news
 from services.prices import fetch_prices
+from services import signals as signals_service
 from services.signals import generate_signals
 from services.calendar import fetch_calendar
-from services import market_hours, mt5_client, performance, trader
+from services import market_hours, mt5_client, news_guard, performance, sentiment, trader
 
 
 # --- in-memory cache -------------------------------------------------------
@@ -83,6 +85,7 @@ hub = Hub()
 
 async def refresh_news() -> None:
     Cache.news = await fetch_all_news()
+    news_guard.update_sentiment(Cache.news)
     Cache.updated_at = datetime.now(timezone.utc)
     await hub.broadcast({"type": "news", "data": [n.model_dump(mode="json") for n in Cache.news]})
 
@@ -98,14 +101,17 @@ async def refresh_signals() -> None:
     Cache.updated_at = datetime.now(timezone.utc)
     await hub.broadcast({"type": "signals", "data": [s.model_dump(mode="json") for s in Cache.signals]})
 
-    actions = await asyncio.to_thread(trader.run, Cache.signals)
+    actions = await asyncio.to_thread(trader.run, signals_service.latest_decisions)
     if actions:
         Cache.trades = (Cache.trades + actions)[-100:]
         await hub.broadcast({"type": "trades", "data": actions})
 
 
 async def refresh_calendar() -> None:
-    Cache.calendar = await fetch_calendar()
+    events = await fetch_calendar()
+    if events or not Cache.calendar:  # keep the last good calendar if a fetch fails
+        Cache.calendar = events
+    news_guard.update_events(events)
     Cache.updated_at = datetime.now(timezone.utc)
     await hub.broadcast({"type": "calendar", "data": [c.model_dump(mode="json") for c in Cache.calendar]})
 
@@ -118,13 +124,9 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(mt5_client.connect)
 
     # Prime the cache
-    await asyncio.gather(
-        refresh_news(),
-        refresh_prices(),
-        refresh_signals(),
-        refresh_calendar(),
-        return_exceptions=True,
-    )
+    # News and calendar first, so the trader knows about blackouts before its first run
+    await asyncio.gather(refresh_news(), refresh_calendar(), return_exceptions=True)
+    await asyncio.gather(refresh_prices(), refresh_signals(), return_exceptions=True)
 
     scheduler = AsyncIOScheduler()
     scheduler.add_job(refresh_news, "interval", seconds=settings.news_refresh_secs)
@@ -168,7 +170,9 @@ def health() -> dict:
             "available": mt5_client.mt5 is not None,
             "auto_trade": settings.auto_trade_enabled,
         },
+        "strategy": settings.strategy,
         "trading_window": _trading_window(),
+        "news": news_guard.status(settings.fx_pairs),
     }
 
 
@@ -213,6 +217,17 @@ def get_account() -> dict:
         "trading_window": _trading_window(),
         "recent_trades": Cache.trades[-20:],
     }
+
+
+@app.get("/api/sentiment")
+def get_sentiment() -> dict:
+    """Recency-weighted headline sentiment (rough keyword gauge, -1..+1)."""
+    by_currency = news_guard.currency_sentiment()
+    pairs = {}
+    for pair in settings.fx_pairs:
+        bias, n = sentiment.pair_bias(pair, by_currency)
+        pairs[pair] = {"bias": bias, "headlines": n}
+    return {"currencies": by_currency, "pairs": pairs, **news_guard.status(settings.fx_pairs)}
 
 
 @app.get("/api/stats")

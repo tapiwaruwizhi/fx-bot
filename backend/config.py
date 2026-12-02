@@ -62,6 +62,30 @@ class Settings(BaseSettings):
     auto_trade_max_positions: int = 3
     auto_trade_skip_after_open_hours: float = 2    # no new trades for this long after the Sunday open
     auto_trade_stop_before_close_hours: float = 2  # no new trades this close to the Friday close
+    auto_trade_rank_by_score: bool = False  # give free position slots to the strongest signals first
+
+    # Strategy (see services/strategies.py): sma_rsi | trend | breakout | meanrev
+    strategy: str = "sma_rsi"
+    trend_filter_len: int = 200       # long-trend SMA length (bars)
+    trend_adx_min: float = 20         # minimum ADX(14) to take a crossover
+    trend_atr_sl: float = 2.0         # stop loss = this x ATR(14)
+    trend_atr_tp: float = 4.0         # take profit = this x ATR(14)
+    breakout_asia_start_utc: int = 0  # Asian range is measured between these UTC hours
+    breakout_asia_end_utc: int = 7
+    breakout_entry_end_utc: int = 10  # breakouts after this hour are ignored
+    breakout_exit_hour_utc: int = 20  # close breakout trades at this hour
+    breakout_rr: float = 1.5          # take profit = this x the stop distance
+    meanrev_band_k: float = 2.0       # Bollinger band width in standard deviations
+    meanrev_adx_max: float = 25       # only fade when ADX(14) is below this (100 = no filter)
+    meanrev_atr_sl: float = 2.0       # stop loss = this x ATR(14); take profit = back at SMA(20)
+
+    # News awareness (see services/news_guard.py)
+    news_blackout_enabled: bool = True
+    news_blackout_before_min: int = 30
+    news_blackout_after_min: int = 30
+    news_blackout_impacts: str = "high"   # comma list: high,medium,low
+    news_sentiment_filter: bool = False   # skip trades against recent headline sentiment
+    news_sentiment_threshold: float = 0.3
 
     class Config:
         env_file = ".env"

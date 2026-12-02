@@ -113,6 +113,41 @@ def rates(pair: str, count: int = 300, timeframe: Optional[str] = None) -> pd.Da
     return df.rename(columns=str.capitalize)[["Open", "High", "Low", "Close"]]
 
 
+_server_offset_hours: Optional[int] = None
+
+
+def server_offset_hours() -> int:
+    """Hours the broker's server clock is ahead of UTC (MT5 bar and tick times
+    are server time). Measured from a fresh EURUSD tick; the last good value
+    is reused while the market is closed."""
+    global _server_offset_hours
+    import time as _time
+    try:
+        raw = tick(settings.fx_pairs[0]).time - _time.time()
+        hours = round(raw / 3600)
+        if abs(raw - hours * 3600) < 900:  # tick is fresh
+            _server_offset_hours = hours
+    except Exception as e:
+        print(f"[mt5] server offset check failed: {e}")
+    return _server_offset_hours if _server_offset_hours is not None else 2
+
+
+def rates_utc(pair: str, count: int = 300, timeframe: Optional[str] = None) -> pd.DataFrame:
+    """Like rates(), but with the index converted from server time to real UTC."""
+    df = rates(pair, count, timeframe)
+    df.index = df.index - pd.Timedelta(hours=server_offset_hours())
+    return df
+
+
+def pip_size(pair: str) -> float:
+    if not connect():
+        raise RuntimeError("MT5 not connected")
+    sym = symbol(pair)
+    with _lock:
+        _ensure_symbol(sym)
+        return _pip(mt5.symbol_info(sym))
+
+
 def tick(pair: str):
     if not connect():
         raise RuntimeError("MT5 not connected")

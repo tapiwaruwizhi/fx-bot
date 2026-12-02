@@ -56,6 +56,13 @@ def week_bounds(now: Optional[datetime] = None) -> Tuple[datetime, datetime, dat
     return week_open, week_close, next_open
 
 
+def is_open(now: Optional[datetime] = None) -> bool:
+    """True while the FX market is open (ignores bank holidays)."""
+    now = now or datetime.now(timezone.utc)
+    week_open, week_close, _ = week_bounds(now)
+    return week_open <= now < week_close
+
+
 def _fmt(dt: datetime) -> str:
     """Show times in this computer's local timezone."""
     return dt.astimezone().strftime("%a %d %b %H:%M")

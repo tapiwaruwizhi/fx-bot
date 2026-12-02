@@ -1,6 +1,6 @@
 """Pydantic schemas shared by services and API."""
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Dict, Optional, List
 from datetime import datetime
 
 
@@ -14,6 +14,7 @@ class NewsItem(BaseModel):
     sentiment: Optional[str] = None   # "bullish" | "bearish" | "neutral"
     sentiment_score: Optional[float] = None
     pairs: List[str] = []             # e.g. ["EURUSD", "USDJPY"]
+    currencies: Dict[str, float] = {}  # sentiment per currency, e.g. {"USD": -1.0, "EUR": 1.0}
 
 
 class PriceTick(BaseModel):

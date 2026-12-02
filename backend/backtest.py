@@ -1,31 +1,37 @@
-"""Backtest the auto-trader's rules on MT5 price history.
+"""Backtest the auto-trader on MT5 price history and compare strategies.
 
-Replays exactly what services/trader.py does, bar by bar:
-  * the same SMA(20/50) + RSI(14) signals and net score per pair
-  * the same entry rule (score >= min score -> BUY, <= -min score -> SELL),
-    closing an opposite position first, one position per pair, max positions
-  * the same trading window (no new trades on the weekend or in the first /
-    last hours of the week, see services/market_hours.py)
+Uses the same strategy code as the live bot (services/strategies.py) and
+the same trading rules as services/trader.py:
+  * strategy exits, then entries inside the trading window only
+  * one position per pair, max positions, optional ranking by score
   * stop loss / take profit, and the broker's spread on every entry and exit
 
 Run it on the PC with MT5 (the terminal must be open and logged in):
 
     cd backend
-    .venv\\Scripts\\python.exe backtest.py                      # default sweep, 1 year
-    .venv\\Scripts\\python.exe backtest.py --days 730           # 2 years
-    .venv\\Scripts\\python.exe backtest.py --timeframes H1 --scores 0.1 --sl-tp 30/60
+    .venv\\Scripts\\python.exe backtest.py                       # all strategies, default grids
+    .venv\\Scripts\\python.exe backtest.py --strategies trend --timeframes H1,H4
+    .venv\\Scripts\\python.exe backtest.py --offline             # reuse cached data, no MT5
+    .venv\\Scripts\\python.exe backtest.py --help
 
 It only reads price history; it never places orders. Price data is cached
-in backend/data/, so --offline re-runs without MT5. Results are printed and
-saved to backend/backtests/.
+in backend/data/. Results are printed and saved to backend/backtests/.
+
+Things it can't test: the news blackout and sentiment filter (no historical
+news), and slippage.
 
 Assumptions (all on the cautious side):
-  * signals are evaluated at each bar open on closed bars; live, the bot
-    checks every 15 minutes, so its entries can be a little earlier or later
+  * decisions are made at each bar open from closed bars; live, the bot
+    checks every 15 minutes, so its entries can be a little later
   * if a bar touches both the stop loss and the take profit, the stop loss
     is assumed to have been hit first
   * the spread is MT5's recorded spread for each bar, plus --extra-spread
   * profit per pip is converted at today's exchange rate
+  * MT5 often holds only ~1 bar per day for older dates; that sparse part
+    is detected and dropped, so the tested period can be shorter than --days
+  * demo feeds contain bad ticks (impossible one-bar prices); they are
+    clipped (strategies.repair_spikes) and the count is printed. A feed
+    with many of them can't be trusted for testing however it is cleaned.
 """
 from __future__ import annotations
 
@@ -33,6 +39,7 @@ import argparse
 import json
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -43,13 +50,13 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from config import settings  # noqa: E402
-from services import market_hours, mt5_client  # noqa: E402
-from services.signals import _rsi  # noqa: E402  (same RSI as the live bot)
+from services import market_hours, mt5_client, strategies  # noqa: E402
+from services.strategies import Params  # noqa: E402
 
 DATA_DIR = HERE / "data"
 OUT_DIR = HERE / "backtests"
 TF_MINUTES = {"M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D1": 1440}
-MIN_BARS_SMA, MIN_BARS_RSI = 55, 20  # same minimums as services/signals.py
+WARMUP = 260  # bars before the first trade, enough for every indicator
 
 
 # --- data ---------------------------------------------------------------------
@@ -63,12 +70,23 @@ def load_history(pair: str, tf: str, days: int, offline: bool) -> tuple[pd.DataF
         df.to_csv(cache)
         meta_file.write_text(json.dumps(meta))
     elif cache.exists() and meta_file.exists():
-        df = pd.read_csv(cache, index_col=0)
+        df = pd.read_csv(cache, index_col=0, float_precision="round_trip")  # exact, so --offline matches live
         df.index = pd.to_datetime(df.index)
         meta = json.loads(meta_file.read_text())
     else:
         raise SystemExit(f"--offline: no cached data for {pair} {tf}; run once with MT5 open first")
     return df.iloc[-count:], meta
+
+
+def dense_tail(df: pd.DataFrame, tf: str) -> pd.DataFrame:
+    """Drop the old part of the history where MT5 only has a few bars per day.
+    A stretch is sparse when the typical gap between bars is over 1.5 bars."""
+    if len(df) < 200:
+        return df
+    gap_min = df.index.to_series().diff().dt.total_seconds().div(60)
+    typical = gap_min.rolling(50, min_periods=50).median()
+    sparse = np.flatnonzero((typical > 1.5 * TF_MINUTES[tf]).to_numpy())
+    return df.iloc[sparse[-1] + 1:] if len(sparse) else df
 
 
 def server_to_utc(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
@@ -82,105 +100,121 @@ def server_to_utc(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
         t = times[g].replace(tzinfo=timezone.utc)
         week_open = market_hours.week_bounds(t)[0]
         true_open = min((week_open, week_open + timedelta(days=7)), key=lambda c: abs(t - c))
-        offsets[g] = round((t - true_open).total_seconds() / 3600)
+        hours = round((t - true_open).total_seconds() / 3600)
+        if abs(hours) <= 14:  # a gap that isn't a weekend (missing data) gives nonsense
+            offsets[g] = hours
     s = pd.Series(offsets).ffill().bfill()
     hours = s.fillna(0).to_numpy()
     return pd.DatetimeIndex(index - pd.to_timedelta(hours, unit="h")).tz_localize("UTC")
 
 
-def net_scores(close: pd.Series) -> pd.Series:
-    """Vectorised copy of signals._sma_cross + signals._rsi_signal, summed like trader._net_scores.
-    Value at bar i = net score computed from bars 0..i."""
-    n = np.arange(1, len(close) + 1)
-    diff = close.rolling(20).mean() - close.rolling(50).mean()
-    sma_strength = np.round(np.minimum(diff.abs() / close * 100, 1.0), 3)
-    sma = np.where(diff > 0, sma_strength, -sma_strength)
-    sma = np.where((n >= MIN_BARS_SMA) & diff.notna(), sma, 0.0)
-
-    rsi = _rsi(close)
-    buy, sell = rsi < 30, rsi > 70
-    rs = np.where(buy, (30 - rsi) / 30, np.where(sell, (rsi - 70) / 30, 0.0))
-    rs = np.round(np.minimum(rs, 1.0), 3)
-    rsi_score = np.where(buy, rs, np.where(sell, -rs, 0.0))
-    rsi_score = np.where((n >= MIN_BARS_RSI) & rsi.notna(), rsi_score, 0.0)
-    return pd.Series(sma + rsi_score, index=close.index)
-
-
-def prepare(pairs: list[str], tf: str, days: int, offline: bool) -> dict:
-    """Align all pairs on one timeline; score[i] uses only bars closed before bar i."""
-    frames, metas = {}, {}
+def prepare(pairs: list[str], tf: str, days: int, offline: bool, trim: bool = True,
+            repair: bool = True) -> dict:
+    """Load every pair and put the bars on real UTC time."""
+    frames, metas, notes, spikes = {}, {}, [], {}
     for pair in pairs:
         df, meta = load_history(pair, tf, days, offline)
+        before = len(df)
+        if trim:
+            df = dense_tail(df, tf)
+        if len(df) < before:
+            notes.append(f"{pair}: {before - len(df)} sparse old bars dropped")
+        if len(df) < WARMUP + 100:
+            raise SystemExit(f"{pair} {tf}: only {len(df)} usable bars. In MT5, open a {pair} {tf} chart "
+                             "and scroll back (Home key) to download more history, then re-run.")
+        df = df.copy()
+        if repair:
+            df, fixed = strategies.repair_spikes(df, meta["pip"])
+            spikes[pair] = fixed
         df.index = server_to_utc(df.index)
-        df = df[~df.index.duplicated()]
-        df["Score"] = net_scores(df["Close"]).shift(1)  # live bot drops the forming bar
-        frames[pair], metas[pair] = df, meta
-    times = sorted(set().union(*(f.index for f in frames.values())))
-    idx = pd.DatetimeIndex(times)
-    cols = {p: {c: f[c].reindex(idx).tolist() for c in ("Open", "High", "Low", "Close", "Spread", "Score")}
-            for p, f in frames.items()}
+        frames[pair], metas[pair] = df[~df.index.duplicated()], meta
+    idx = pd.DatetimeIndex(sorted(set().union(*(f.index for f in frames.values()))))
+    first = int(idx.searchsorted(max(f.index[WARMUP] for f in frames.values())))
     allowed = [market_hours.trading_window(t.to_pydatetime())[0] for t in idx]
-    start = max(f.index[MIN_BARS_SMA] for f in frames.values())  # skip indicator warm-up
-    return {"tf": tf, "times": idx, "cols": cols, "metas": metas, "allowed": allowed,
-            "first": int(idx.searchsorted(start))}
+    raw = {p: {c: f[c].reindex(idx).tolist() for c in ("Open", "High", "Low", "Close", "Spread")}
+           for p, f in frames.items()}
+    return {"tf": tf, "times": idx, "frames": frames, "metas": metas, "raw": raw,
+            "allowed": allowed, "first": first, "notes": notes, "spikes": spikes}
+
+
+def decisions(data: dict, p: Params) -> dict:
+    """Strategy output per pair, shifted one bar: what is known at each bar's open."""
+    idx, out = data["times"], {}
+    for pair, f in data["frames"].items():
+        d = strategies.compute(f, p, data["metas"][pair]["pip"]).shift(1)
+        d = d.reindex(idx)
+        out[pair] = {
+            "entry": d["entry"].fillna(0).astype(int).tolist(),
+            "exit_long": d["exit_long"].fillna(False).astype(bool).tolist(),
+            "exit_short": d["exit_short"].fillna(False).astype(bool).tolist(),
+            "sl": d["sl"].tolist(), "tp": d["tp"].tolist(), "score": d["score"].fillna(0.0).tolist(),
+        }
+    return out
 
 
 # --- simulation ---------------------------------------------------------------
 
-def simulate(data: dict, min_score: float, sl_pips: float, tp_pips: float,
-             max_positions: int, volume: float, extra_spread_pips: float,
-             commission_per_lot: float) -> list[dict]:
-    times, cols, metas, allowed = data["times"], data["cols"], data["metas"], data["allowed"]
-    pairs = list(cols)
+def simulate(data: dict, p: Params, max_positions: int, volume: float, extra_spread_pips: float,
+             commission_per_lot: float, rank_by_score: bool) -> list[dict]:
+    times, raw, metas, allowed = data["times"], data["raw"], data["metas"], data["allowed"]
+    dec = decisions(data, p)
+    pairs = list(raw)
     pos: dict[str, dict] = {}
     trades: list[dict] = []
 
     def close(pair: str, i: int, price: float, reason: str) -> None:
-        p = pos.pop(pair)
+        q = pos.pop(pair)
         pip = metas[pair]["pip"]
-        pips = (price - p["entry"]) / pip if p["dir"] == "BUY" else (p["entry"] - price) / pip
+        pips = (price - q["entry"]) / pip if q["dir"] == "BUY" else (q["entry"] - price) / pip
         per_pip = metas[pair]["profit_per_pip_per_lot"] or 10.0
         trades.append({
-            "pair": pair, "direction": p["dir"], "opened": times[p["i"]], "closed": times[i],
-            "entry": p["entry"], "exit": price, "reason": reason, "pips": round(pips, 1),
+            "pair": pair, "direction": q["dir"], "opened": times[q["i"]], "closed": times[i],
+            "entry": q["entry"], "exit": price, "reason": reason, "pips": round(pips, 1),
             "profit": round(pips * per_pip * volume - commission_per_lot * volume, 2),
         })
 
     for i in range(data["first"], len(times)):
         bars = {}
         for pair in pairs:
-            c = cols[pair]
+            c = raw[pair]
             o = c["Open"][i]
             if o == o:  # not NaN: this pair has a bar now
                 spread = (c["Spread"][i] if c["Spread"][i] == c["Spread"][i] else 0.0) \
                     + extra_spread_pips * metas[pair]["pip"]
-                bars[pair] = (o, c["High"][i], c["Low"][i], c["Close"][i], spread, c["Score"][i])
+                bars[pair] = (o, c["High"][i], c["Low"][i], spread)
 
         # 1) price gapped through SL/TP at the open (e.g. Monday open)
         for pair in list(pos):
             if pair not in bars:
                 continue
-            o, _, _, _, spread, _ = bars[pair]
-            p = pos[pair]
-            px = o if p["dir"] == "BUY" else o + spread  # BUY exits at bid, SELL at ask
-            if (p["dir"] == "BUY" and (px <= p["sl"] or px >= p["tp"])) or \
-               (p["dir"] == "SELL" and (px >= p["sl"] or px <= p["tp"])):
+            o, _, _, spread = bars[pair]
+            q = pos[pair]
+            px = o if q["dir"] == "BUY" else o + spread  # BUY exits at bid, SELL at ask
+            if (q["dir"] == "BUY" and (px <= q["sl"] or px >= q["tp"])) or \
+               (q["dir"] == "SELL" and (px >= q["sl"] or px <= q["tp"])):
                 close(pair, i, px, "gap")
 
-        # 2) the trader's decision at the bar open (same rules as trader.run)
+        # 2) strategy exits (any time the market is open)
+        for pair in list(pos):
+            if pair not in bars:
+                continue
+            q, d = pos[pair], dec[pair]
+            if (q["dir"] == "BUY" and d["exit_long"][i]) or (q["dir"] == "SELL" and d["exit_short"][i]):
+                o, _, _, spread = bars[pair]
+                close(pair, i, o if q["dir"] == "BUY" else o + spread, "exit")
+
+        # 3) entries (same rules as trader.run), inside the trading window only
         if allowed[i]:
-            for pair in pairs:
-                if pair not in bars:
+            cands = [pair for pair in pairs if pair in bars and dec[pair]["entry"][i]]
+            if rank_by_score:
+                cands.sort(key=lambda pr: -abs(dec[pr]["score"][i]))
+            for pair in cands:
+                d = dec[pair]
+                want = "BUY" if d["entry"][i] > 0 else "SELL"
+                sl, tp = d["sl"][i], d["tp"][i]
+                if sl != sl or tp != tp:
                     continue
-                o, _, _, _, spread, score = bars[pair]
-                if score != score:
-                    continue
-                if score >= min_score:
-                    want = "BUY"
-                elif score <= -min_score:
-                    want = "SELL"
-                else:
-                    continue
+                o, _, _, spread = bars[pair]
                 existing = pos.get(pair)
                 if existing and existing["dir"] == want:
                     continue
@@ -188,36 +222,33 @@ def simulate(data: dict, min_score: float, sl_pips: float, tp_pips: float,
                     close(pair, i, o if existing["dir"] == "BUY" else o + spread, "signal")
                 elif len(pos) >= max_positions:
                     continue
-                pip = metas[pair]["pip"]
                 if want == "BUY":
                     entry = o + spread
-                    pos[pair] = {"dir": want, "entry": entry, "i": i,
-                                 "sl": entry - sl_pips * pip, "tp": entry + tp_pips * pip}
+                    pos[pair] = {"dir": want, "entry": entry, "i": i, "sl": entry - sl, "tp": entry + tp}
                 else:
                     entry = o
-                    pos[pair] = {"dir": want, "entry": entry, "i": i,
-                                 "sl": entry + sl_pips * pip, "tp": entry - tp_pips * pip}
+                    pos[pair] = {"dir": want, "entry": entry, "i": i, "sl": entry + sl, "tp": entry - tp}
 
-        # 3) stop loss / take profit during the bar (stop loss first if both)
+        # 4) stop loss / take profit during the bar (stop loss first if both)
         for pair in list(pos):
             if pair not in bars:
                 continue
-            _, h, l, _, spread, _ = bars[pair]
-            p = pos[pair]
-            if p["dir"] == "BUY":
-                if l <= p["sl"]:
-                    close(pair, i, p["sl"], "sl")
-                elif h >= p["tp"]:
-                    close(pair, i, p["tp"], "tp")
+            _, h, l, spread = bars[pair]
+            q = pos[pair]
+            if q["dir"] == "BUY":
+                if l <= q["sl"]:
+                    close(pair, i, q["sl"], "sl")
+                elif h >= q["tp"]:
+                    close(pair, i, q["tp"], "tp")
             else:
-                if h + spread >= p["sl"]:
-                    close(pair, i, p["sl"], "sl")
-                elif l + spread <= p["tp"]:
-                    close(pair, i, p["tp"], "tp")
+                if h + spread >= q["sl"]:
+                    close(pair, i, q["sl"], "sl")
+                elif l + spread <= q["tp"]:
+                    close(pair, i, q["tp"], "tp")
 
     # still open at the end: close at the last price
     for pair in list(pos):
-        c = cols[pair]
+        c = raw[pair]
         last = max(j for j in range(len(times)) if c["Close"][j] == c["Close"][j])
         spread = c["Spread"][last] if c["Spread"][last] == c["Spread"][last] else 0.0
         close(pair, last, c["Close"][last] if pos[pair]["dir"] == "BUY" else c["Close"][last] + spread, "end")
@@ -248,32 +279,68 @@ def metrics(trades: list[dict], start: datetime, end: datetime) -> dict:
 
 # --- command line -------------------------------------------------------------
 
-def parse_sl_tp(text: str) -> list[tuple[float, float]]:
-    out = []
-    for part in text.split(","):
-        sl, tp = part.split("/")
-        out.append((float(sl), float(tp)))
-    return out
+def parse_pairs_of_numbers(text: str) -> list[tuple[float, float]]:
+    return [tuple(float(x) for x in part.split("/")) for part in text.split(",")]  # type: ignore[misc]
+
+
+def grid(strategy: str, tf: str, args, base: Params) -> list[Params]:
+    """Parameter combinations to try for one strategy on one timeframe."""
+    if strategy == "sma_rsi":
+        return [replace(base, strategy=strategy, min_score=s, sl_pips=sl, tp_pips=tp)
+                for s in args.scores for sl, tp in args.sl_tp]
+    if strategy == "trend":
+        return [replace(base, strategy=strategy, adx_min=a, atr_sl=sl, atr_tp=tp)
+                for a in args.adx for sl, tp in args.atr]
+    if strategy == "breakout":
+        if TF_MINUTES[tf] > 60:
+            return []  # needs intraday bars to see the Asian range
+        return [replace(base, strategy=strategy, rr=rr, asia_end=end, entry_end=end + 3)
+                for rr in args.rr for end in args.asia_end]
+    if strategy == "meanrev":
+        return [replace(base, strategy=strategy, band_k=k, adx_max=a, mr_atr_sl=sl)
+                for k in args.bands for a in args.adx_max for sl in args.mr_sl]
+    raise SystemExit(f"unknown strategy {strategy}; use one of {', '.join(strategies.NAMES)}")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Backtest the FX bot's auto-trading rules on MT5 history.")
-    ap.add_argument("--days", type=int, default=365, help="history to test (default 365)")
+    ap = argparse.ArgumentParser(description="Backtest the FX bot's strategies on MT5 history.")
+    ap.add_argument("--days", type=int, default=365, help="history to request (default 365)")
+    ap.add_argument("--strategies", default=",".join(strategies.NAMES), help="comma list (default: all)")
     ap.add_argument("--timeframes", default="H1,M15,H4", help="comma list, e.g. H1,M15 (default H1,M15,H4)")
-    ap.add_argument("--scores", default="0.05,0.1,0.2", help="min scores to try (default 0.05,0.1,0.2)")
-    ap.add_argument("--sl-tp", default="20/40,30/60,50/100", help="stop/target pips (default 20/40,30/60,50/100)")
     ap.add_argument("--pairs", default=",".join(settings.fx_pairs), help="comma list (default: config pairs)")
+    ap.add_argument("--scores", default="0.05,0.1,0.2", help="sma_rsi: min scores to try")
+    ap.add_argument("--sl-tp", default="20/40,30/60,50/100", help="sma_rsi: stop/target pips to try")
+    ap.add_argument("--adx", default="0,20,25", help="trend: minimum ADX values to try (0 = no ADX filter)")
+    ap.add_argument("--atr", default="1.5/3,2/4,3/6", help="trend: stop/target as multiples of ATR")
+    ap.add_argument("--rr", default="1,1.5,2", help="breakout: reward/risk ratios to try")
+    ap.add_argument("--asia-end", default="7,8", help="breakout: UTC hour the Asian range ends")
+    ap.add_argument("--bands", default="2,2.5", help="meanrev: Bollinger band widths (std devs) to try")
+    ap.add_argument("--adx-max", default="25,100", help="meanrev: only fade below this ADX (100 = no filter)")
+    ap.add_argument("--mr-sl", default="2,3", help="meanrev: stop loss as multiples of ATR")
     ap.add_argument("--volume", type=float, default=settings.auto_trade_volume, help="lots per trade")
     ap.add_argument("--max-positions", type=int, default=settings.auto_trade_max_positions)
+    ap.add_argument("--rank-by-score", action=argparse.BooleanOptionalAction,
+                    default=settings.auto_trade_rank_by_score,
+                    help="strongest signals get free slots first (default: AUTO_TRADE_RANK_BY_SCORE)")
     ap.add_argument("--extra-spread", type=float, default=0.0, help="extra pips of cost per trade")
     ap.add_argument("--commission", type=float, default=0.0, help="round-trip commission per lot")
     ap.add_argument("--offline", action="store_true", help="use cached data in backend/data/, no MT5")
+    ap.add_argument("--keep-sparse", action="store_true", help="don't drop sparse old history (not advised)")
+    ap.add_argument("--keep-spikes", action="store_true", help="don't repair bad ticks in the price data")
     args = ap.parse_args()
 
-    pairs = [p.strip().upper() for p in args.pairs.split(",") if p.strip()]
-    tfs = [t.strip().upper() for t in args.timeframes.split(",") if t.strip()]
-    scores = [float(s) for s in args.scores.split(",")]
-    sl_tps = parse_sl_tp(args.sl_tp)
+    pairs = [x.strip().upper() for x in args.pairs.split(",") if x.strip()]
+    tfs = [x.strip().upper() for x in args.timeframes.split(",") if x.strip()]
+    names = [x.strip().lower() for x in args.strategies.split(",") if x.strip()]
+    args.scores = [float(x) for x in args.scores.split(",")]
+    args.sl_tp = parse_pairs_of_numbers(args.sl_tp)
+    args.adx = [float(x) for x in args.adx.split(",")]
+    args.atr = parse_pairs_of_numbers(args.atr)
+    args.rr = [float(x) for x in args.rr.split(",")]
+    args.asia_end = [int(x) for x in args.asia_end.split(",")]
+    args.bands = [float(x) for x in args.bands.split(",")]
+    args.adx_max = [float(x) for x in args.adx_max.split(",")]
+    args.mr_sl = [float(x) for x in args.mr_sl.split(",")]
     for tf in tfs:
         if tf not in TF_MINUTES or tf not in mt5_client.TIMEFRAMES:
             raise SystemExit(f"unknown timeframe {tf}; use one of {', '.join(mt5_client.TIMEFRAMES)}")
@@ -281,41 +348,49 @@ def main() -> None:
         raise SystemExit("Can't connect to MT5. Open the terminal and log in, check MT5_ENABLED/MT5_* "
                          "in .env, or use --offline with cached data.")
 
-    current = (settings.mt5_timeframe.upper(), settings.auto_trade_min_score,
-               settings.auto_trade_sl_pips, settings.auto_trade_tp_pips)
+    base = strategies.from_settings()
+    current = (settings.mt5_timeframe.upper(), base)
     rows, all_trades = [], {}
     t0 = time.time()
     for tf in tfs:
         print(f"Loading {tf} history for {len(pairs)} pairs ...", flush=True)
-        data = prepare(pairs, tf, args.days, args.offline)
+        data = prepare(pairs, tf, args.days, args.offline, trim=not args.keep_sparse,
+                       repair=not args.keep_spikes)
         start, end = data["times"][data["first"]].to_pydatetime(), data["times"][-1].to_pydatetime()
-        for score in scores:
-            for sl, tp in sl_tps:
-                trades = simulate(data, score, sl, tp, args.max_positions, args.volume,
-                                  args.extra_spread, args.commission)
-                key = (tf, score, sl, tp)
-                all_trades[key] = trades
-                rows.append({"timeframe": tf, "min_score": score, "sl/tp": f"{sl:g}/{tp:g}",
-                             "now": "<-" if key == current else "", **metrics(trades, start, end)})
-        print(f"  tested {start:%d %b %Y} to {end:%d %b %Y}", flush=True)
+        dropped = f"; sparse older history dropped for {len(data['notes'])} pairs" if data["notes"] else ""
+        print(f"  testing {start:%d %b %Y} to {end:%d %b %Y} ({(end - start).days} days){dropped}", flush=True)
+        fixed = {k: v for k, v in data["spikes"].items() if v}
+        if fixed:
+            total = sum(len(f) for f in data["frames"].values())
+            print(f"  repaired {sum(fixed.values())} bars with bad ticks ({sum(fixed.values()) / total:.1%}): "
+                  + ", ".join(f"{k} {v}" for k, v in sorted(fixed.items(), key=lambda kv: -kv[1])), flush=True)
+        for name in names:
+            for p in grid(name, tf, args, base):
+                trades = simulate(data, p, args.max_positions, args.volume, args.extra_spread,
+                                  args.commission, args.rank_by_score)
+                all_trades[(tf, p)] = trades
+                rows.append({"strategy": name, "timeframe": tf, "settings": p.label(),
+                             "now": "<-" if (tf, p) == current else "", "_key": (tf, p),
+                             "days": (end - start).days, **metrics(trades, start, end)})
 
     table = pd.DataFrame(rows).sort_values("net_profit", ascending=False, na_position="last")
     OUT_DIR.mkdir(exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
-    table.to_csv(OUT_DIR / f"{stamp}_summary.csv", index=False)
-    best = table.iloc[0]
-    best_key = (best["timeframe"], best["min_score"], *map(float, best["sl/tp"].split("/")))
+    best_key = table.iloc[0]["_key"]
     for name, key in (("best", best_key), ("current", current)):
-        if key in all_trades:
+        if all_trades.get(key):
             pd.DataFrame(all_trades[key]).to_csv(OUT_DIR / f"{stamp}_trades_{name}.csv", index=False)
+    table = table.drop(columns="_key")
+    table.to_csv(OUT_DIR / f"{stamp}_summary.csv", index=False)
 
-    pd.set_option("display.width", 200)
+    pd.set_option("display.width", 250)
+    pd.set_option("display.max_rows", 500)
     print(f"\nResults at {args.volume:g} lots, profit in account currency "
           f"({len(rows)} runs in {time.time() - t0:.0f}s; '<-' = your current .env settings):\n")
     print(table.to_string(index=False))
-    print(f"\nSaved to {OUT_DIR}\\{stamp}_summary.csv (+ trade lists for the best and current settings)")
-    print("Look for profit_factor > 1.2 in BOTH halves before trusting a setting; "
-          "the best row of a sweep is usually partly luck.")
+    print(f"\nSaved to {OUT_DIR / (stamp + '_summary.csv')} (+ trade lists for the best and current settings)")
+    print("Trust a setting only if profit_factor is above ~1.2 with 100+ trades and BOTH halves are "
+          "positive.\nThe best row of a sweep is usually partly luck.")
 
 
 if __name__ == "__main__":

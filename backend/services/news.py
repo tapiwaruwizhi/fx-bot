@@ -15,6 +15,7 @@ import httpx
 
 from config import settings
 from models import NewsItem
+from services import sentiment
 
 
 # Currencies and common tickers that appear in headlines
@@ -113,6 +114,7 @@ async def _fetch_feed(client: httpx.AsyncClient, url: str) -> List[NewsItem]:
                 sentiment=label,
                 sentiment_score=score,
                 pairs=_detect_pairs(text),
+                currencies=sentiment.score_text(text),
             )
         )
     return items

@@ -1,12 +1,12 @@
-"""Technical signal generation.
+"""Signal generation.
 
-Starter strategies:
-  * SMA(20) vs SMA(50) crossover (MT5 bars at MT5_TIMEFRAME when MT5 is
-    connected, otherwise daily ECB rates)
-  * RSI(14) overbought/oversold
+With MT5 connected, the strategy chosen by STRATEGY (services/strategies.py)
+is evaluated on closed MT5 bars for every pair. The result is kept in
+`latest_decisions` for the auto-trader and turned into Signal objects for
+the dashboard.
 
-Replace / extend with your own strategies. Each returns a Signal object
-with strength in [0, 1].
+Without MT5 (e.g. on Render) only the original SMA/RSI signals are shown,
+computed from daily ECB rates; nothing is traded.
 """
 from __future__ import annotations
 from datetime import datetime, timezone
@@ -17,7 +17,7 @@ import pandas as pd
 
 from config import settings
 from models import Signal
-from services import mt5_client
+from services import mt5_client, strategies
 from services.market_data import usd_history, pair_series
 
 
@@ -78,21 +78,60 @@ def _rsi_signal(df: pd.DataFrame, pair: str) -> Optional[Signal]:
     )
 
 
+# pair -> what the strategy wants after the last closed bar; read by services/trader.py
+latest_decisions: dict[str, dict] = {}
+
+
+def _decide(pair: str, p: strategies.Params) -> tuple[dict, pd.DataFrame]:
+    bars = mt5_client.rates_utc(pair, count=strategies.bars_needed(p) + 1).iloc[:-1]  # drop the forming bar
+    pip = mt5_client.pip_size(pair)
+    bars, _ = strategies.repair_spikes(bars, pip)  # same bad-tick repair as the backtest
+    row = strategies.compute(bars, p, pip).iloc[-1]
+    entry = {1: "BUY", -1: "SELL"}.get(int(row["entry"]))
+    decision = {
+        "pair": pair,
+        "entry": entry,
+        "exit_long": bool(row["exit_long"]),
+        "exit_short": bool(row["exit_short"]),
+        "sl_pips": round(float(row["sl"]) / pip, 1) if entry else None,
+        "tp_pips": round(float(row["tp"]) / pip, 1) if entry else None,
+        "score": float(row["score"]),
+        "bar_time": bars.index[-1].to_pydatetime(),
+        "reason": strategies.describe(row, p),
+    }
+    return decision, bars
+
+
 def generate_signals() -> List[Signal]:
+    global latest_decisions
     use_mt5 = mt5_client.connect()
     usd_df = None
     if not use_mt5:
+        latest_decisions = {}
         try:
             usd_df = usd_history()
         except Exception as e:
             print(f"[signals] failed: {e}")
             return []
 
+    p = strategies.from_settings()
     signals: List[Signal] = []
+    decisions: dict[str, dict] = {}
     for pair in settings.fx_pairs:
         try:
             if use_mt5:
-                df = mt5_client.rates(pair).iloc[:-1]  # drop the still-forming bar
+                decision, df = _decide(pair, p)
+                decisions[pair] = decision
+                if p.strategy != "sma_rsi":
+                    signals.append(Signal(
+                        pair=pair,
+                        direction=decision["entry"] or "HOLD",
+                        strength=round(min(abs(decision["score"]), 1.0), 3),
+                        strategy=p.strategy,
+                        reason=decision["reason"],
+                        generated_at=datetime.now(timezone.utc),
+                    ))
+                    continue
             else:
                 df = pd.DataFrame({"Close": pair_series(pair, usd_df)})
             for fn in (_sma_cross, _rsi_signal):
@@ -101,4 +140,6 @@ def generate_signals() -> List[Signal]:
                     signals.append(sig)
         except Exception as e:
             print(f"[signals] {pair} failed: {e}")
+    if use_mt5:
+        latest_decisions = decisions
     return signals

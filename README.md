@@ -15,13 +15,20 @@ fx-bot/
 │   ├── config.py              pairs, feeds, refresh cadence, MT5 / auto-trade settings
 │   ├── models.py              Pydantic schemas
 │   ├── services/
-│   │   ├── news.py            RSS aggregation + naive sentiment
+│   │   ├── news.py            RSS aggregation
+│   │   ├── sentiment.py       currency-aware headline sentiment
+│   │   ├── news_guard.py      event blackout, sentiment filter, calendar history
 │   │   ├── market_data.py     daily ECB rates via Frankfurter (fallback data source)
 │   │   ├── prices.py          live MT5 ticks, else Frankfurter
-│   │   ├── signals.py         SMA(20/50) cross + RSI(14)
+│   │   ├── strategies.py      sma_rsi / trend / breakout / meanrev (shared with backtest)
+│   │   ├── signals.py         runs the chosen strategy on MT5 bars
 │   │   ├── calendar.py        ForexFactory weekly economic calendar
 │   │   ├── mt5_client.py      MetaTrader 5 connection, rates, orders
-│   │   └── trader.py          signals -> demo-only MT5 orders
+│   │   ├── trader.py          strategy decisions -> demo-only MT5 orders
+│   │   ├── market_hours.py    trading window (weekend, first/last hours)
+│   │   └── performance.py     live trade stats
+│   ├── backtest.py            strategy comparison on MT5 history
+│   ├── run_bot.py             unattended runner (logs to logs/)
 │   ├── requirements.txt
 │   └── .env.example
 └── frontend/
@@ -59,7 +66,7 @@ copy .env.example .env
 python main.py             # http://localhost:8000
 ```
 
-Endpoints: `/health`, `/api/snapshot`, `/api/news`, `/api/prices`, `/api/signals`, `/api/calendar`, `/api/account`, `/ws`. `/health` reports how many items each source has, which is the quickest way to spot a broken source.
+Endpoints: `/health`, `/api/snapshot`, `/api/news`, `/api/prices`, `/api/signals`, `/api/calendar`, `/api/account`, `/api/stats`, `/api/sentiment`, `/ws`. `/health` reports how many items each source has, which is the quickest way to spot a broken source.
 
 ### MetaTrader 5 (optional, Windows only)
 
@@ -79,18 +86,44 @@ Auto-trading (`AUTO_TRADE_ENABLED=true`) is off by default and **only trades on 
 
 This can't run on Render/Linux: the MetaTrader5 package needs the Windows terminal next to it. Without MT5 the backend falls back to Frankfurter.
 
+### Strategies
+
+`STRATEGY` in `.env` picks what the bot trades (`services/strategies.py`, shared with the backtest):
+
+| Strategy | Idea | Stops |
+|---|---|---|
+| `sma_rsi` | Original: SMA(20/50) gap + RSI extremes, in the market almost always | fixed pips |
+| `trend` | SMA(20/50) crossover, only with the long trend (SMA 200) and ADX above a minimum | ATR multiples |
+| `breakout` | First close outside the Asian-session range around the London open; one trade per pair per day, flat by evening. Needs `MT5_TIMEFRAME=M15` or `H1` | range / reward-risk |
+| `meanrev` | Fade the first close outside the Bollinger band when ADX is low; target the average | ATR stop |
+
+Trend, breakout and meanrev signal on one bar and are traded once. Use a timeframe of M15 or longer (signals refresh every 15 minutes).
+
+### News awareness
+
+- **Event blackout** (on by default): no new trade on a pair from 30 min before to 30 min after a high-impact calendar event for either currency (`NEWS_BLACKOUT_*`). Open trades are left alone.
+- **Currency-aware sentiment**: each headline is scored per currency ("Dollar falls as euro rallies" = USD -1, EUR +1), weighted towards recent news. `/api/sentiment` shows scores per currency and pair plus upcoming high-impact events. It is keyword matching, so a rough gauge only. `NEWS_SENTIMENT_FILTER=true` makes the bot skip trades against it (off by default; can't be backtested).
+- Calendar events are saved to `backend\data\calendar_history.json` as they are seen, so future backtests can replay the blackout.
+
+`/health` shows the active strategy, the trading window and which pairs are currently blacked out.
+
 ### Backtest and live stats
 
-`backend\backtest.py` replays the auto-trader's exact rules (signals, score threshold, trading window, SL/TP, max positions, spread) over MT5 price history and compares settings. It only reads history; it never places orders. MT5 must be open.
+`backend\backtest.py` replays the bot's rules over MT5 price history with the same strategy code and compares strategies and settings. It only reads history; it never places orders. MT5 must be open (or use `--offline` with cached data).
 
 ```powershell
 cd backend
-.venv\Scripts\python.exe backtest.py                        # H1/M15/H4 x 3 scores x 3 SL/TP, 1 year
-.venv\Scripts\python.exe backtest.py --days 730 --timeframes H4 --sl-tp 40/80,50/100,60/120
+.venv\Scripts\python.exe backtest.py                              # all strategies, default grids
+.venv\Scripts\python.exe backtest.py --strategies trend,meanrev --timeframes H1,H4
+.venv\Scripts\python.exe backtest.py --offline --keep-spikes      # raw data, no bad-tick repair
 .venv\Scripts\python.exe backtest.py --help
 ```
 
-Results print as a table (sorted by profit; `<-` marks your current `.env` settings) and are saved to `backend\backtests\`. Price history is cached in `backend\data\`, so `--offline` re-runs without MT5. Trust a setting only if `profit_factor` is above about 1.2 and both `1st_half` and `2nd_half` are positive.
+Results print as a table (sorted by profit; `<-` marks your current `.env` settings) and are saved to `backend\backtests\`. Trust a setting only if `profit_factor` is above about 1.2 with 100+ trades and both `1st_half` and `2nd_half` are positive.
+
+Data caveats the backtest handles and reports:
+- **Sparse history**: MT5 often holds about one bar per day for older dates. That part is dropped, so the tested period can be shorter than `--days`. To get more, open the chart in MT5 and scroll back (Home key).
+- **Bad ticks**: demo feeds print impossible prices for a bar or two. They are clipped and counted ("repaired N bars"). If more than about 0.5% of bars need repair, don't trust the results, especially for `meanrev`, which profits from fake spikes. The news blackout and sentiment filter can't be backtested (no historical news).
 
 `/api/stats?days=30` reports the bot's real closed demo trades from MT5: win rate, average win/loss, profit factor, results per pair and how trades closed (sl / tp / bot).
 
