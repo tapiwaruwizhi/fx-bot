@@ -22,6 +22,7 @@ dist/
 data/
 backtests/
 *.log
+logs/
 *.sqlite3
 *.db
 
@@ -30,3 +31,6 @@ backtests/
 .idea/
 .DS_Store
 Thumbs.db
+# Google service account keys
+secrets/
+*service-account*.json

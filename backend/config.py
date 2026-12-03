@@ -71,6 +71,18 @@ class Settings(BaseSettings):
     auto_trade_skip_after_open_hours: float = 2    # no new trades for this long after the Sunday open
     auto_trade_stop_before_close_hours: float = 2  # no new trades this close to the Friday close
     auto_trade_rank_by_score: bool = False  # give free position slots to the strongest signals first
+    # Risk profiles to run side by side (services/profiles.py), e.g. "conservative,neutral,aggressive".
+    # Each trades under MT5_MAGIC + its offset with its own timeframe, lots and limits.
+    # Empty = the single STRATEGY / AUTO_TRADE_* setup above.
+    auto_trade_profiles: str = ""
+
+    # Daily profit and loss review (services/reviewer.py). Runs just after midnight UTC
+    # for the day before; always written to logs/daily_results.csv.
+    daily_review_enabled: bool = True
+    # Google Sheets: the spreadsheet ID from its URL, and the service account's JSON key file.
+    # Share the sheet with the service account's email (Editor). Leave empty to skip.
+    google_sheet_id: str = ""
+    google_service_account_file: str = ""
 
     # Strategy (see services/strategies.py): sma_rsi | trend | breakout | meanrev
     strategy: str = "sma_rsi"

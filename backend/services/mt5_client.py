@@ -183,14 +183,24 @@ def account() -> Optional[dict]:
     }
 
 
-def positions(bot_only: bool = False) -> list[dict]:
+def _bot_magics() -> set[int]:
+    from services.profiles import all_magics
+    return all_magics()
+
+
+def positions(bot_only: bool = False, magic: Optional[int] = None) -> list[dict]:
+    """Open positions. bot_only: any of the bot's magic numbers (all profiles);
+    magic: only that one."""
     if not connect():
         return []
     with _lock:
         raw = mt5.positions_get() or ()
+    mine = _bot_magics() if bot_only else None
     out = []
     for p in raw:
-        if bot_only and p.magic != settings.mt5_magic:
+        if magic is not None and p.magic != magic:
+            continue
+        if mine is not None and p.magic not in mine:
             continue
         out.append({
             "ticket": p.ticket,
@@ -221,7 +231,7 @@ def _pip(info) -> float:
 
 
 def open_market(pair: str, direction: str, volume: float,
-                sl_pips: float, tp_pips: float, comment: str) -> dict:
+                sl_pips: float, tp_pips: float, comment: str, magic: Optional[int] = None) -> dict:
     """Send a market order. Caller is responsible for the demo-only check."""
     if not connect():
         raise RuntimeError("MT5 not connected")
@@ -246,7 +256,7 @@ def open_market(pair: str, direction: str, volume: float,
             "sl": round(sl, info.digits) if sl_pips else 0.0,
             "tp": round(tp, info.digits) if tp_pips else 0.0,
             "deviation": settings.mt5_deviation_points,
-            "magic": settings.mt5_magic,
+            "magic": settings.mt5_magic if magic is None else magic,
             "comment": comment[:31],  # MT5 comment limit
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": _filling_mode(info),
@@ -274,7 +284,7 @@ def close_position(ticket: int) -> dict:
             "position": p.ticket,
             "price": t.bid if is_buy else t.ask,
             "deviation": settings.mt5_deviation_points,
-            "magic": settings.mt5_magic,
+            "magic": p.magic,  # the closing deal keeps the profile's magic number
             "comment": "fx-bot close",
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": _filling_mode(info),
@@ -329,8 +339,9 @@ def history(pair: str, timeframe: str, count: int) -> tuple[pd.DataFrame, dict]:
     return df[["Open", "High", "Low", "Close", "Spread"]], meta
 
 
-def bot_deals(days: int = 30) -> list[dict]:
-    """The bot's closed trades (positions opened with MT5_MAGIC) from the last `days`."""
+def bot_deals(days: int = 30, magics: Optional[set[int]] = None) -> list[dict]:
+    """The bot's closed trades from the last `days`: positions opened under any
+    of the bot's magic numbers, or only those in `magics`."""
     if not connect():
         return []
     now = datetime.now(timezone.utc)
@@ -339,8 +350,10 @@ def bot_deals(days: int = 30) -> list[dict]:
     # and look further back for the opening deals of positions closed in range.
     with _lock:
         deals = mt5.history_deals_get(start - timedelta(days=30), now + timedelta(days=1)) or ()
+    wanted = magics if magics is not None else _bot_magics()
     opened = {d.position_id: d for d in deals
-              if d.magic == settings.mt5_magic and d.entry == mt5.DEAL_ENTRY_IN}
+              if d.magic in wanted and d.entry == mt5.DEAL_ENTRY_IN}
+    offset = timedelta(hours=server_offset_hours())
     reasons = {}
     for name in ("SL", "TP", "SO", "EXPERT", "CLIENT", "MOBILE", "WEB"):
         code = getattr(mt5, f"DEAL_REASON_{name}", None)
@@ -365,6 +378,9 @@ def bot_deals(days: int = 30) -> list[dict]:
             "close_price": d.price,
             "opened_server_time": datetime.utcfromtimestamp(o.time).isoformat(),
             "closed_server_time": datetime.utcfromtimestamp(d.time).isoformat(),
+            "opened_utc": (datetime.utcfromtimestamp(o.time) - offset).replace(tzinfo=timezone.utc).isoformat(),
+            "closed_utc": (datetime.utcfromtimestamp(d.time) - offset).replace(tzinfo=timezone.utc).isoformat(),
+            "magic": o.magic,
             "profit": round(profit, 2),
             "close_reason": reasons.get(d.reason, str(d.reason)),
         })

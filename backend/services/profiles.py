@@ -34,6 +34,19 @@ class Profile:
     rank_by_score: bool = False   # strongest signals get free slots first
     magic_offset: int = 0         # added to MT5_MAGIC when run live
     notes: str = field(default="", compare=False)
+    # Backtest results (2026-12-03, Jan to Dec 2026, no extra cost), used by the daily
+    # review to spot live trading drifting away from what was tested
+    expected_win_rate: float = field(default=0.0, compare=False)      # %
+    expected_profit_factor: float = field(default=0.0, compare=False)
+    expected_max_drawdown: float = field(default=0.0, compare=False)  # account currency
+    # UTC time the profile's rules went live. Trades opened earlier under the same
+    # magic number (e.g. the old sma_rsi trades under neutral's) are left out of the review
+    live_since: str = field(default="", compare=False)
+
+    @property
+    def magic(self) -> int:
+        from config import settings
+        return settings.mt5_magic + self.magic_offset
 
 
 _MEANREV = Params(strategy="meanrev")
@@ -43,15 +56,37 @@ PROFILES: dict[str, Profile] = {
         name="conservative", timeframe="H1",
         params=replace(_MEANREV, band_k=2.5, adx_max=25, mr_atr_sl=3.0),
         volume=0.01, max_positions=2, max_daily_losses=2, rank_by_score=True, magic_offset=1,
-        notes="fewer, stronger fades; stops for the day after 2 losers"),
+        notes="fewer, stronger fades; stops for the day after 2 losers",
+        expected_win_rate=65.0, expected_profit_factor=1.57, expected_max_drawdown=36.57),
+    # neutral keeps the bot's original magic number, so it carries on managing
+    # trades opened before profiles were switched on
     "neutral": Profile(
         name="neutral", timeframe="H1",
         params=replace(_MEANREV, band_k=2.0, adx_max=100, mr_atr_sl=2.0),
-        volume=0.01, max_positions=3, magic_offset=2,
-        notes="the current live settings"),
+        volume=0.01, max_positions=3, magic_offset=0,
+        notes="the current live settings",
+        expected_win_rate=56.4, expected_profit_factor=1.50, expected_max_drawdown=67.51,
+        live_since="2026-12-02T11:40:00+00:00"),  # bot restarted on meanrev
     "aggressive": Profile(
         name="aggressive", timeframe="M15",
         params=replace(_MEANREV, band_k=2.0, adx_max=100, mr_atr_sl=3.0),
         volume=0.03, max_positions=6, magic_offset=3,
-        notes="M15 signals, 3x size, more trades open"),
+        notes="M15 signals, 3x size, more trades open",
+        expected_win_rate=62.8, expected_profit_factor=1.62, expected_max_drawdown=1242.69),
 }
+
+
+def active() -> list[Profile]:
+    """Profiles named in AUTO_TRADE_PROFILES, in that order (empty = profiles off)."""
+    from config import settings
+    names = [n.strip().lower() for n in settings.auto_trade_profiles.split(",") if n.strip()]
+    unknown = [n for n in names if n not in PROFILES]
+    if unknown:
+        raise ValueError(f"AUTO_TRADE_PROFILES: unknown profile(s) {unknown}; use {list(PROFILES)}")
+    return [PROFILES[n] for n in names]
+
+
+def all_magics() -> set[int]:
+    """Every magic number the bot may have traded under."""
+    from config import settings
+    return {settings.mt5_magic} | {p.magic for p in PROFILES.values()}

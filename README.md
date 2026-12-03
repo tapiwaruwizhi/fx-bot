@@ -141,6 +141,35 @@ Data caveats the backtest handles and reports:
 
 `/api/stats?days=30` reports the bot's real closed demo trades from MT5: win rate, average win/loss, profit factor, results per pair and how trades closed (sl / tp / bot).
 
+### Risk profiles live
+
+`AUTO_TRADE_PROFILES=conservative,neutral,aggressive` in `.env` makes the bot trade all three profiles at once on the demo account. Each runs on its own timeframe with its own lots, position limit and daily loss stop, and tags its orders with its own magic number: neutral keeps `MT5_MAGIC` (so it still manages trades opened before profiles were switched on), conservative is `MT5_MAGIC + 1` and aggressive `MT5_MAGIC + 3`. A profile only ever closes its own positions, so two profiles can hold the same pair; this needs a hedging account (ADSS demo is). `/health` lists the active profiles. Leave the setting empty to go back to the single `STRATEGY` setup.
+
+### Daily review
+
+Just after midnight UTC the bot reviews the day before, one row per profile: trades closed, wins, losses, net profit and the account balance. It compares the last 30 days with the profile's backtest and adds a note when they drift apart: profit factor under 1, win rate 10+ points below the backtest, or a drawdown deeper than the backtest's worst, each with a suggested action. It only judges once a profile has 30 trades in the window, and it ignores trades opened before the profile went live (`live_since` in `services/profiles.py`). If the bot was off at midnight it catches up on the previous day at start-up; the balance is then the balance at that time.
+
+Rows go to `backend\logs\daily_results.csv`, and to the Google Sheet's "Daily Results" tab when it is set up (below). A day is never written twice, and rows that failed to upload are retried on the next run. `/api/review?day=2026-12-03` previews a day without saving it.
+
+### Google Sheets
+
+The bot writes with a Google service account: a robot Google account with its own key file. To set it up once:
+
+1. Go to https://console.cloud.google.com, create a project (e.g. "fx-bot"), then open **APIs & Services → Library**, search for **Google Sheets API** and click **Enable**.
+2. Open **IAM & Admin → Service Accounts → Create service account**. Give it a name such as `fx-bot-sheets`; it needs no roles. Click **Done**.
+3. Click the new service account, open **Keys → Add key → Create new key → JSON**. A `.json` file downloads. Treat it like a password.
+4. Move it to `backend\secrets\google-service-account.json`. The `secrets` folder is in `.gitignore`.
+5. Open the JSON file, copy the `client_email` value (it ends in `iam.gserviceaccount.com`), then share the Google Sheet with that address as **Editor**.
+6. In `backend\.env` set `GOOGLE_SHEET_ID` (the long ID in the sheet's URL, between `/d/` and `/edit`) and `GOOGLE_SERVICE_ACCOUNT_FILE=secrets/google-service-account.json`.
+
+Check it from `backend`:
+
+```powershell
+.venv\Scripts\python.exe -c "from services import sheets, reviewer; print(sheets.check()); print(reviewer.sync_sheet(), 'rows written')"
+```
+
+It prints `ok: 'Forex' as fx-bot-sheets@...` and copies any days already in the CSV to the sheet. Restart the bot afterwards; `/health` shows the same status under `google_sheets`.
+
 ### Run at Windows logon
 
 `scripts\install-startup.ps1` registers a scheduled task, "FX Bot", that runs `scripts\start-bot.ps1` one minute after you log in. The launcher opens the MT5 terminal (from `MT5_PATH`) if it isn't running, waits 30 s for it to log in, then runs the backend via `backend\run_bot.py` on `http://127.0.0.1:8000` and restarts it if it stops.

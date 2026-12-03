@@ -82,8 +82,10 @@ def _rsi_signal(df: pd.DataFrame, pair: str) -> Optional[Signal]:
 latest_decisions: dict[str, dict] = {}
 
 
-def _decide(pair: str, p: strategies.Params) -> tuple[dict, pd.DataFrame]:
-    bars = mt5_client.rates_utc(pair, count=strategies.bars_needed(p) + 1).iloc[:-1]  # drop the forming bar
+def _decide(pair: str, p: strategies.Params, timeframe: Optional[str] = None) -> tuple[dict, pd.DataFrame]:
+    """timeframe: bars to use (default MT5_TIMEFRAME); risk profiles pass their own."""
+    bars = mt5_client.rates_utc(pair, count=strategies.bars_needed(p) + 1,
+                                timeframe=timeframe).iloc[:-1]  # drop the forming bar
     pip = mt5_client.pip_size(pair)
     bars, _ = strategies.repair_spikes(bars, pip)  # same bad-tick repair as the backtest
     row = strategies.compute(bars, p, pip).iloc[-1]

@@ -10,6 +10,7 @@ GET  /api/calendar        — economic calendar
 GET  /api/snapshot        — everything in one call (used by dashboard on load)
 GET  /api/account         — MT5 account, open positions, recent auto-trades
 GET  /api/stats?days=30    — results of the bot's closed demo trades
+GET  /api/review?day=...   — daily profit and loss review per risk profile (preview, not saved)
 GET  /api/sentiment       — news sentiment per currency and pair, upcoming high-impact events
 WS   /ws                  — pushes snapshots as they refresh
 """
@@ -30,7 +31,8 @@ from services.prices import fetch_prices
 from services import signals as signals_service
 from services.signals import generate_signals
 from services.calendar import fetch_calendar
-from services import market_hours, mt5_client, news_guard, performance, sentiment, trader
+from services import (market_hours, mt5_client, news_guard, performance, profiles, reviewer, sentiment,
+                      sheets, trader)
 
 
 # --- in-memory cache -------------------------------------------------------
@@ -107,6 +109,13 @@ async def refresh_signals() -> None:
         await hub.broadcast({"type": "trades", "data": actions})
 
 
+async def daily_review() -> None:
+    try:
+        await asyncio.to_thread(reviewer.run)
+    except Exception as e:
+        print(f"[review] failed: {type(e).__name__} {e}")
+
+
 async def refresh_calendar() -> None:
     events = await fetch_calendar()
     if events or not Cache.calendar:  # keep the last good calendar if a fetch fails
@@ -133,6 +142,10 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(refresh_prices, "interval", seconds=settings.prices_refresh_secs)
     scheduler.add_job(refresh_signals, "interval", seconds=settings.signals_refresh_secs)
     scheduler.add_job(refresh_calendar, "interval", seconds=settings.calendar_refresh_secs)
+    if settings.mt5_enabled and settings.daily_review_enabled:
+        # yesterday's review just after midnight UTC, and now in case it was missed
+        scheduler.add_job(daily_review, "cron", hour=0, minute=10, timezone="UTC")
+        asyncio.create_task(daily_review())
     scheduler.start()
     try:
         yield
@@ -171,6 +184,9 @@ def health() -> dict:
             "auto_trade": settings.auto_trade_enabled,
         },
         "strategy": settings.strategy,
+        "profiles": [{"name": p.name, "timeframe": p.timeframe, "magic": p.magic, "lots": p.volume,
+                      "max_open": p.max_positions} for p in profiles.active()],
+        "google_sheets": sheets.check() if settings.google_sheet_id else "not configured",
         "trading_window": _trading_window(),
         "news": news_guard.status(settings.fx_pairs),
     }
@@ -234,6 +250,15 @@ def get_sentiment() -> dict:
 def get_stats(days: int = 30) -> dict:
     """Win rate, profit factor and per-pair results of the bot's closed trades."""
     return performance.bot_trade_stats(days)
+
+
+@app.get("/api/review")
+def get_review(day: Optional[str] = None) -> dict:
+    """Preview the daily review for a UTC day (YYYY-MM-DD, default yesterday).
+    Nothing is saved; the scheduled job does that."""
+    from datetime import date, timedelta
+    d = date.fromisoformat(day) if day else datetime.now(timezone.utc).date() - timedelta(days=1)
+    return {"day": d.isoformat(), "columns": reviewer.COLUMNS, "rows": reviewer.review(d)}
 
 
 @app.websocket("/ws")
