@@ -107,6 +107,17 @@ class Settings(BaseSettings):
     news_sentiment_filter: bool = False   # skip trades against recent headline sentiment
     news_sentiment_threshold: float = 0.3
 
+    # AI news analyst (see services/news_ai.py). Off unless enabled and a key is set.
+    anthropic_api_key: str = ""
+    news_ai_enabled: bool = False
+    news_ai_model: str = "claude-haiku-5-5"
+    news_ai_daily_budget_usd: float = 1.0   # stop calling Claude for the rest of the UTC day past this
+    news_ai_max_age_min: int = 60           # only headlines younger than this are sent
+    # No new trades on a currency's pairs for this long after an unscheduled high-impact
+    # headline (a surprise intervention, emergency cut...). Off by default.
+    news_ai_shock_blackout: bool = False
+    news_ai_shock_blackout_min: int = 30
+
     class Config:
         env_file = ".env"
 

@@ -15,6 +15,9 @@ class NewsItem(BaseModel):
     sentiment_score: Optional[float] = None
     pairs: List[str] = []             # e.g. ["EURUSD", "USDJPY"]
     currencies: Dict[str, float] = {}  # sentiment per currency, e.g. {"USD": -1.0, "EUR": 1.0}
+    # AI analyst's judgment when NEWS_AI_ENABLED (services/news_ai.py): impact, scheduled,
+    # reason, and the keyword scores it replaced in `currencies`
+    ai: Optional[dict] = None
 
 
 class PriceTick(BaseModel):

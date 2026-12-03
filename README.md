@@ -17,6 +17,7 @@ fx-bot/
 │   ├── services/
 │   │   ├── news.py            RSS aggregation
 │   │   ├── sentiment.py       currency-aware headline sentiment
+│   │   ├── news_ai.py         Claude judges new headlines (optional)
 │   │   ├── news_guard.py      event blackout, sentiment filter, calendar history
 │   │   ├── market_data.py     daily ECB rates via Frankfurter (fallback data source)
 │   │   ├── prices.py          live MT5 ticks, else Frankfurter
@@ -103,9 +104,28 @@ Trend, breakout and meanrev signal on one bar and are traded once. Use a timefra
 
 - **Event blackout** (on by default): no new trade on a pair from 30 min before to 30 min after a high-impact calendar event for either currency (`NEWS_BLACKOUT_*`). Open trades are left alone.
 - **Currency-aware sentiment**: each headline is scored per currency ("Dollar falls as euro rallies" = USD -1, EUR +1), weighted towards recent news. `/api/sentiment` shows scores per currency and pair plus upcoming high-impact events. It is keyword matching, so a rough gauge only. `NEWS_SENTIMENT_FILTER=true` makes the bot skip trades against it (off by default; can't be backtested).
+- **AI news analyst** (off by default, see below): Claude judges each new headline instead of the keyword gauge.
 - Calendar events are saved to `backend\data\calendar_history.json` as they are seen, so future backtests can replay the blackout.
 
 `/health` shows the active strategy, the trading window and which pairs are currently blacked out.
+
+### AI news analyst
+
+Every 5 minutes, headlines younger than an hour that haven't been judged yet go to Claude in batches. For each one it says whether it matters for FX, which currencies it moves and how strongly, the impact (low / medium / high), and whether it was scheduled (a data release, a planned meeting) or a surprise.
+
+- Claude's scores replace the keyword scores in `/api/sentiment`, so the sentiment filter uses them too. Each headline in `/api/news` gets an `ai` field with the judgment and the old keyword scores.
+- `NEWS_AI_SHOCK_BLACKOUT=true` (off by default) blocks new trades on a currency's pairs for 30 min after an unscheduled high-impact headline, such as surprise intervention.
+- Every judgment and every request's cost goes to `backend\logs
+ews_ai.jsonl`. This can't be backtested, so the log is how to check it against what prices did.
+- Spending stops for the rest of the UTC day at `NEWS_AI_DAILY_BUDGET_USD` (default $1, far more than a day on Haiku 5.5 costs). `/api/sentiment` shows today's spend and the last error under `ai_analyst`.
+
+To switch it on:
+
+1. Create an API key at https://platform.claude.com (Settings, API keys) and add credit to the account.
+2. In `backend\.env` set `ANTHROPIC_API_KEY=...` and `NEWS_AI_ENABLED=true`. Optionally pick the model with `NEWS_AI_MODEL` (default `claude-haiku-5-5`, the cheapest; `claude-sonnet-5-5` and `claude-opus-5-5` judge better but cost 20 to 40 times more).
+3. Restart the bot.
+
+Rough cost at about 400 new headlines a day (one request every 5 minutes): Opus 5.5 $2 to $3 a day, Sonnet 5.5 $1 to $1.50, Haiku 5.5 under $0.10. The real figure is in the log after the first day.
 
 ### Backtest and live stats
 
@@ -200,13 +220,13 @@ Without `API_URL` the app defaults to `http://localhost:8000`.
 
 ## Notes
 
-- **News sentiment** is a keyword lexicon. Plug in VADER, FinBERT or an LLM call later behind the same `NewsItem.sentiment` field.
+- **News sentiment** is a keyword lexicon unless the AI news analyst is on.
 - **Signals** are placeholders (SMA cross, RSI). Add MACD, ATR breakouts, price action etc. in `services/signals.py`.
 - **WebSocket** pushes typed messages (`snapshot`, `news`, `prices`, `signals`, `calendar`, `trades`) each time a refresh job runs.
 
 ## Next steps
 
 1. Show MT5 account, positions and auto-trades in the dashboard (`/api/account` and the `trades` WebSocket message already exist).
-2. Add real sentiment (FinBERT or LLM).
+2. After a few weeks of `news_ai.jsonl`, check whether Claude's calls lined up with price moves before letting them filter trades.
 3. Pair filtering + watchlist persistence.
 4. Backtest strategies before trusting the auto-trader.

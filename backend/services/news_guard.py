@@ -6,6 +6,9 @@
    to NEWS_BLACKOUT_AFTER_MIN after an event for either of its currencies.
    Open trades are left alone.
 
+   With NEWS_AI_SHOCK_BLACKOUT=true the same applies for a while after an
+   unscheduled high-impact headline (services/news_ai.py).
+
 2. Sentiment filter (off by default, NEWS_SENTIMENT_FILTER=true to enable).
    Skips a trade when recent headlines lean clearly the other way. The
    headline scoring is rough and can't be backtested, so this is opt-in.
@@ -23,7 +26,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from config import settings
-from services import sentiment
+from services import news_ai, sentiment
 
 HISTORY_FILE = Path(__file__).resolve().parent.parent / "data" / "calendar_history.json"
 
@@ -80,6 +83,12 @@ def blackout(pair: str, now: Optional[datetime] = None) -> Tuple[bool, str]:
             mins = round((e.time - now).total_seconds() / 60)
             when = f"in {mins} min" if mins > 0 else f"{-mins} min ago"
             return True, f"news blackout: {e.currency} {e.title} ({when})"
+    if settings.news_ai_shock_blackout and news_ai.enabled():
+        for sh in news_ai.shocks(now):
+            hit = [c for c in sh["currencies"] if c in (pair[:3], pair[3:])]
+            if hit:
+                mins = round((now - sh["published"]).total_seconds() / 60)
+                return True, f"news shock: {'/'.join(hit)} {sh['title'][:80]} ({mins} min ago)"
     return False, ""
 
 
@@ -118,4 +127,5 @@ def status(pairs: List[str]) -> dict:
         "blocked_pairs": blocked,
         "next_high_impact": upcoming(24)[:5],
         "sentiment_filter": settings.news_sentiment_filter,
+        "ai_analyst": news_ai.status(),
     }

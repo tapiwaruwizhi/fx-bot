@@ -31,7 +31,7 @@ from services.prices import fetch_prices
 from services import signals as signals_service
 from services.signals import generate_signals
 from services.calendar import fetch_calendar
-from services import (market_hours, mt5_client, news_guard, performance, profiles, reviewer, sentiment,
+from services import (market_hours, mt5_client, news_ai, news_guard, performance, profiles, reviewer, sentiment,
                       sheets, trader)
 
 
@@ -86,7 +86,13 @@ hub = Hub()
 # --- refresh jobs ----------------------------------------------------------
 
 async def refresh_news() -> None:
-    Cache.news = await fetch_all_news()
+    news = await fetch_all_news()
+    try:
+        await news_ai.analyse(news)  # does nothing unless NEWS_AI_ENABLED
+    except Exception as e:  # the keyword scores still work without it
+        print(f"[news_ai] {type(e).__name__} {e}")
+    news_ai.apply(news)
+    Cache.news = news
     news_guard.update_sentiment(Cache.news)
     Cache.updated_at = datetime.now(timezone.utc)
     await hub.broadcast({"type": "news", "data": [n.model_dump(mode="json") for n in Cache.news]})
@@ -237,7 +243,8 @@ def get_account() -> dict:
 
 @app.get("/api/sentiment")
 def get_sentiment() -> dict:
-    """Recency-weighted headline sentiment (rough keyword gauge, -1..+1)."""
+    """Recency-weighted headline sentiment, -1..+1 (Claude's judgments when the AI
+    analyst is on, otherwise the rough keyword gauge)."""
     by_currency = news_guard.currency_sentiment()
     pairs = {}
     for pair in settings.fx_pairs:

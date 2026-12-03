@@ -10,3 +10,4 @@ numpy==2.1.1
 apscheduler==3.10.4
 MetaTrader5>=5.0.45; sys_platform == "win32"
 gspread==6.1.4
+anthropic==2.16.0
