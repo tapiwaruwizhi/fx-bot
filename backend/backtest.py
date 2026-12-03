@@ -145,8 +145,8 @@ def decisions(data: dict, p: Params) -> dict:
         d = d.reindex(idx)
         out[pair] = {
             "entry": d["entry"].fillna(0).astype(int).tolist(),
-            "exit_long": d["exit_long"].fillna(False).astype(bool).tolist(),
-            "exit_short": d["exit_short"].fillna(False).astype(bool).tolist(),
+            "exit_long": d["exit_long"].eq(True).tolist(),  # NaN (no bar / warm-up) -> False
+            "exit_short": d["exit_short"].eq(True).tolist(),
             "sl": d["sl"].tolist(), "tp": d["tp"].tolist(), "score": d["score"].fillna(0.0).tolist(),
         }
     return out
@@ -155,23 +155,30 @@ def decisions(data: dict, p: Params) -> dict:
 # --- simulation ---------------------------------------------------------------
 
 def simulate(data: dict, p: Params, max_positions: int, volume: float, extra_spread_pips: float,
-             commission_per_lot: float, rank_by_score: bool) -> list[dict]:
+             commission_per_lot: float, rank_by_score: bool, max_daily_losses: int = 0) -> list[dict]:
+    """max_daily_losses: after this many losing trades in a UTC day, open no
+    new trades until the next day (0 = no limit). Open trades are kept."""
     times, raw, metas, allowed = data["times"], data["raw"], data["metas"], data["allowed"]
     dec = decisions(data, p)
     pairs = list(raw)
     pos: dict[str, dict] = {}
     trades: list[dict] = []
+    losses_on: dict = {}  # UTC date -> losing trades closed that day
 
     def close(pair: str, i: int, price: float, reason: str) -> None:
         q = pos.pop(pair)
         pip = metas[pair]["pip"]
         pips = (price - q["entry"]) / pip if q["dir"] == "BUY" else (q["entry"] - price) / pip
         per_pip = metas[pair]["profit_per_pip_per_lot"] or 10.0
+        profit = round(pips * per_pip * volume - commission_per_lot * volume, 2)
         trades.append({
             "pair": pair, "direction": q["dir"], "opened": times[q["i"]], "closed": times[i],
             "entry": q["entry"], "exit": price, "reason": reason, "pips": round(pips, 1),
-            "profit": round(pips * per_pip * volume - commission_per_lot * volume, 2),
+            "profit": profit,
         })
+        if profit < 0:
+            day = times[i].date()
+            losses_on[day] = losses_on.get(day, 0) + 1
 
     for i in range(data["first"], len(times)):
         bars = {}
@@ -204,7 +211,8 @@ def simulate(data: dict, p: Params, max_positions: int, volume: float, extra_spr
                 close(pair, i, o if q["dir"] == "BUY" else o + spread, "exit")
 
         # 3) entries (same rules as trader.run), inside the trading window only
-        if allowed[i]:
+        stopped_today = max_daily_losses and losses_on.get(times[i].date(), 0) >= max_daily_losses
+        if allowed[i] and not stopped_today:
             cands = [pair for pair in pairs if pair in bars and dec[pair]["entry"][i]]
             if rank_by_score:
                 cands.sort(key=lambda pr: -abs(dec[pr]["score"][i]))
@@ -275,6 +283,116 @@ def metrics(trades: list[dict], start: datetime, end: datetime) -> dict:
         "1st_half": round(df[df.closed < mid].profit.sum(), 2),
         "2nd_half": round(df[df.closed >= mid].profit.sum(), 2),
     }
+
+
+# --- timing ---------------------------------------------------------------------
+
+# Trading sessions by UTC hour of entry (roughly; they shift an hour with daylight saving)
+SESSIONS = [(0, 7, "1 Asia"), (7, 12, "2 London"), (12, 16, "3 London+NY"), (16, 21, "4 New York"),
+            (21, 24, "5 Late/rollover")]
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def timing_report(trades: list[dict], start: datetime, end: datetime, min_trades: int = 30) -> pd.DataFrame:
+    """Profit by entry hour (UTC), weekday and session. A slot is flagged
+    'avoid' only if it lost money in BOTH halves of the period and 'strong'
+    only if it made money in both with profit factor >= 1.3, each with at
+    least min_trades trades; one good or bad half is usually noise."""
+    if not trades:
+        return pd.DataFrame()
+    df = pd.DataFrame(trades)
+    opened = pd.to_datetime(df.opened, utc=True)
+    df["hour"] = opened.dt.hour.map(lambda h: f"{h:02d}h")
+    df["weekday"] = opened.dt.weekday.map(lambda d: f"{d} {WEEKDAYS[d]}")
+    df["session"] = opened.dt.hour.map(lambda h: next(s for a, b, s in SESSIONS if a <= h < b))
+    mid = pd.Timestamp(start + (end - start) / 2)
+    df["half"] = np.where(opened < mid, 1, 2)
+    rows = []
+    for by in ("session", "weekday", "hour"):
+        for slot, g in df.groupby(by):
+            win, loss = g.profit[g.profit > 0].sum(), -g.profit[g.profit < 0].sum()
+            pf = win / loss if loss else float("inf")
+            h1, h2 = g.profit[g.half == 1].sum(), g.profit[g.half == 2].sum()
+            flag = ""
+            if len(g) >= min_trades and h1 < 0 and h2 < 0:
+                flag = "avoid"
+            elif len(g) >= min_trades and h1 > 0 and h2 > 0 and pf >= 1.3:
+                flag = "strong"
+            rows.append({"by": by, "slot": slot, "trades": len(g), "win_rate_%": round((g.profit > 0).mean() * 100, 1),
+                         "profit_factor": round(pf, 2), "net_profit": round(g.profit.sum(), 2),
+                         "1st_half": round(h1, 2), "2nd_half": round(h2, 2), "flag": flag})
+    return pd.DataFrame(rows)
+
+
+# --- risk profiles --------------------------------------------------------------
+
+def run_profiles(args, pairs: list[str]) -> None:
+    """Run the conservative / neutral / aggressive profiles side by side,
+    split the common period into folds, and break each down by time."""
+    from services.profiles import PROFILES
+    names = [x.strip().lower() for x in args.profiles.split(",")] if args.profiles != "all" else list(PROFILES)
+    profs = [PROFILES[n] for n in names]
+    datas, results = {}, []
+    t0 = time.time()
+    for tf in dict.fromkeys(p.timeframe for p in profs):
+        print(f"Loading {tf} history for {len(pairs)} pairs ...", flush=True)
+        datas[tf] = prepare(pairs, tf, args.days, args.offline, trim=not args.keep_sparse,
+                            repair=not args.keep_spikes)
+    for prof in profs:
+        data = datas[prof.timeframe]
+        start, end = data["times"][data["first"]].to_pydatetime(), data["times"][-1].to_pydatetime()
+        trades = simulate(data, prof.params, prof.max_positions, prof.volume, args.extra_spread,
+                          args.commission, prof.rank_by_score, prof.max_daily_losses)
+        results.append((prof, trades, start, end))
+
+    # Folds over the period every profile covers, so they are compared like for like
+    folds = args.walk_forward or 4
+    c_start, c_end = max(pd.Timestamp(r[2]) for r in results), min(pd.Timestamp(r[3]) for r in results)
+    edges = [c_start + (c_end - c_start) * j / folds for j in range(folds + 1)]
+
+    OUT_DIR.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    rows, timings = [], {}
+    for prof, trades, start, end in results:
+        m = metrics(trades, start, end)
+        fold_nets = [_score(_window(trades, edges[k], edges[k + 1]))[1] for k in range(folds)]
+        rows.append({"profile": prof.name, "timeframe": prof.timeframe, "settings": prof.params.label(),
+                     "lots": prof.volume, "max_open": prof.max_positions,
+                     "daily_loss_stop": prof.max_daily_losses or "-", "days": (end - start).days, **m,
+                     "profit/drawdown": round(m["net_profit"] / m["max_drawdown"], 2)
+                     if m.get("max_drawdown") else None,
+                     "folds_positive": f"{sum(x > 0 for x in fold_nets)}/{folds}",
+                     "fold_profits": " ".join(f"{x:+.0f}" for x in fold_nets)})
+        if trades:
+            pd.DataFrame(trades).to_csv(OUT_DIR / f"{stamp}_trades_{prof.name}.csv", index=False)
+        timings[prof.name] = timing_report(trades, start, end)
+        timings[prof.name].to_csv(OUT_DIR / f"{stamp}_timing_{prof.name}.csv", index=False)
+    table = pd.DataFrame(rows)
+    table.to_csv(OUT_DIR / f"{stamp}_profiles.csv", index=False)
+
+    pd.set_option("display.width", 250)
+    pd.set_option("display.max_rows", 500)
+    cost = f", +{args.extra_spread:g} pips extra cost per trade" if args.extra_spread else ""
+    print(f"\nRisk profiles ({time.time() - t0:.0f}s{cost}). Folds: {folds} equal slices of "
+          f"{c_start:%d %b %Y} to {c_end:%d %b %Y}, settings fixed:\n")
+    print(table.drop(columns=["settings"]).to_string(index=False))
+    for prof in profs:
+        print(f"  {prof.name}: {prof.timeframe} {prof.params.label()} - {prof.notes}")
+    print("\nprofit/drawdown is the fairest way to compare: lot sizes differ, so raw profit doesn't.")
+
+    for name, t in timings.items():
+        if t.empty:
+            continue
+        print(f"\nTiming, {name} (UTC; 'avoid' = lost money in both halves, 'strong' = made money in both, PF >= 1.3):")
+        print(t[t.by == "session"].drop(columns="by").to_string(index=False))
+        print(t[t.by == "weekday"].drop(columns="by").to_string(index=False))
+        flagged = t[(t.by == "hour") & (t.flag != "")]
+        if len(flagged):
+            print("  hours flagged:", ", ".join(f"{r.slot} {r.flag} ({r.net_profit:+.0f}, {r.trades} trades)"
+                                                for r in flagged.itertuples()))
+        else:
+            print("  no single hour is consistently good or bad")
+    print(f"\nSaved to {OUT_DIR / (stamp + '_profiles.csv')} (+ trade lists and timing tables per profile)")
 
 
 # --- walk-forward ---------------------------------------------------------------
@@ -392,6 +510,9 @@ def main() -> None:
                     help="also run an anchored walk-forward with this many out-of-sample folds (e.g. 4)")
     ap.add_argument("--wf-min-trades", type=int, default=20,
                     help="walk-forward: a setting needs this many in-sample trades per chunk to be picked")
+    ap.add_argument("--profiles", nargs="?", const="all", default="",
+                    help="run the risk profiles (services/profiles.py) instead of the strategy sweep: "
+                         "all, or a comma list such as conservative,neutral. Includes a timing breakdown")
     args = ap.parse_args()
 
     pairs = [x.strip().upper() for x in args.pairs.split(",") if x.strip()]
@@ -412,6 +533,9 @@ def main() -> None:
     if not args.offline and not mt5_client.connect():
         raise SystemExit("Can't connect to MT5. Open the terminal and log in, check MT5_ENABLED/MT5_* "
                          "in .env, or use --offline with cached data.")
+    if args.profiles:
+        run_profiles(args, pairs)
+        return
 
     base = strategies.from_settings()
     current = (settings.mt5_timeframe.upper(), base)
