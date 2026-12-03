@@ -18,6 +18,8 @@ fx-bot/
 │   │   ├── news.py            RSS aggregation
 │   │   ├── sentiment.py       currency-aware headline sentiment
 │   │   ├── news_ai.py         Claude judges new headlines (optional)
+│   │   ├── advisor.py         weekly Claude review that suggests changes (optional)
+│   │   ├── emailer.py         sends the advisor's email over SMTP
 │   │   ├── news_guard.py      event blackout, sentiment filter, calendar history
 │   │   ├── market_data.py     daily ECB rates via Frankfurter (fallback data source)
 │   │   ├── prices.py          live MT5 ticks, else Frankfurter
@@ -189,6 +191,21 @@ Check it from `backend`:
 ```
 
 It prints `ok: 'Forex' as fx-bot-sheets@...` and copies any days already in the CSV to the sheet. Restart the bot afterwards; `/health` shows the same status under `google_sheets`.
+
+### Weekly AI advisor
+
+Every Saturday at 08:00 UTC (after the Friday close) Claude Opus 5.5 reviews the last 30 days: each profile's live results next to its backtest, results by pair, session, weekday, direction and exit reason, the daily review rows, and how often the news analyst's calls matched the price move over the next two hours. It returns up to five suggestions, each with the exact setting to change, the evidence, a confidence level and the risk. When there isn't enough data it says so.
+
+Nothing is changed automatically. The suggestions are emailed to you, added to the sheet's Suggestions tab with Status "New" (set it to Accepted, Rejected or Applied), and saved to `backend\logsdvice\<date>.md`. A run costs about $0.04.
+
+Set `ADVISOR_ENABLED=true` in `backend\.env`. For the email, using Gmail:
+
+1. Turn on 2-step verification for the Google account.
+2. Create an app password at https://myaccount.google.com/apppasswords.
+3. In `backend\.env` set `SMTP_USER=<your Gmail address>` and `SMTP_PASSWORD=<the app password>` (and `EMAIL_TO` to send somewhere else).
+4. Restart the bot. `/health` shows the advisor's schedule and where email goes.
+
+To run it now: `cd backend` then `.venv\Scripts\python -m services.advisor` (add `--no-email` to skip the email).
 
 ### Run at Windows logon
 

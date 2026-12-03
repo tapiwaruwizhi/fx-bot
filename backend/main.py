@@ -31,7 +31,7 @@ from services.prices import fetch_prices
 from services import signals as signals_service
 from services.signals import generate_signals
 from services.calendar import fetch_calendar
-from services import (market_hours, mt5_client, news_ai, news_guard, performance, profiles, reviewer, sentiment,
+from services import (advisor, emailer, market_hours, mt5_client, news_ai, news_guard, performance, profiles, reviewer, sentiment,
                       sheets, trader)
 
 
@@ -122,6 +122,13 @@ async def daily_review() -> None:
         print(f"[review] failed: {type(e).__name__} {e}")
 
 
+async def weekly_advice() -> None:
+    try:
+        await asyncio.to_thread(advisor.run)
+    except Exception as e:
+        print(f"[advisor] failed: {type(e).__name__} {e}")
+
+
 async def refresh_calendar() -> None:
     events = await fetch_calendar()
     if events or not Cache.calendar:  # keep the last good calendar if a fetch fails
@@ -152,6 +159,9 @@ async def lifespan(app: FastAPI):
         # yesterday's review just after midnight UTC, and now in case it was missed
         scheduler.add_job(daily_review, "cron", hour=0, minute=10, timezone="UTC")
         asyncio.create_task(daily_review())
+    if settings.mt5_enabled and settings.advisor_enabled:
+        scheduler.add_job(weekly_advice, "cron", day_of_week=settings.advisor_day,
+                          hour=settings.advisor_hour_utc, minute=0, timezone="UTC")
     scheduler.start()
     try:
         yield
@@ -193,6 +203,9 @@ def health() -> dict:
         "profiles": [{"name": p.name, "timeframe": p.timeframe, "magic": p.magic, "lots": p.volume,
                       "max_open": p.max_positions} for p in profiles.active()],
         "google_sheets": sheets.check() if settings.google_sheet_id else "not configured",
+        "advisor": {"enabled": settings.advisor_enabled, "model": settings.advisor_model,
+                    "runs": f"{settings.advisor_day} {settings.advisor_hour_utc:02d}:00 UTC",
+                    "email": emailer.recipient() if emailer.configured() else "not configured"},
         "trading_window": _trading_window(),
         "news": news_guard.status(settings.fx_pairs),
     }

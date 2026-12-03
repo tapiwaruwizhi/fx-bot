@@ -118,6 +118,20 @@ class Settings(BaseSettings):
     news_ai_shock_blackout: bool = False
     news_ai_shock_blackout_min: int = 30
 
+    # Weekly AI advisor (see services/advisor.py): suggests changes, never applies them
+    advisor_enabled: bool = False
+    advisor_model: str = "claude-opus-5-5"
+    advisor_day: str = "sat"          # day of week (UTC) it runs: mon..sun
+    advisor_hour_utc: int = 8
+    advisor_days: int = 30            # how far back it looks
+
+    # Email (services/emailer.py), e.g. Gmail with an app password
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    email_to: str = ""                # default: smtp_user
+
     class Config:
         env_file = ".env"
 

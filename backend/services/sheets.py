@@ -17,6 +17,9 @@ from pathlib import Path
 from config import settings
 
 DAILY_TAB = "Daily Results"
+SUGGESTIONS_TAB = "Suggestions"
+SUGGESTION_COLUMNS = ["Date", "Applies to", "Suggestion", "Change", "Evidence", "Confidence", "Risk",
+                      "Status", "Model"]
 WIN_RATE_COL = 6  # column G holds one ARRAYFORMULA for the whole column; never write over it
 
 _client = None
@@ -58,6 +61,30 @@ def append_daily_results(rows: list[list]) -> int:
     first = len(ws.col_values(1)) + 1
     ws.update(values=new, range_name=f"A{first}:J{first + len(new) - 1}", value_input_option="USER_ENTERED")
     return len(new)
+
+
+def append_suggestions(day: str, model: str, suggestions: list) -> int:
+    """Add the advisor's suggestions to the Suggestions tab with Status "New"
+    (creating the tab if needed). Returns the number of rows written."""
+    import gspread
+    sh = _sheet()
+    try:
+        ws = sh.worksheet(SUGGESTIONS_TAB)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(SUGGESTIONS_TAB, rows=200, cols=len(SUGGESTION_COLUMNS))
+        ws.update(values=[SUGGESTION_COLUMNS], range_name="A1:I1")
+    if not suggestions:
+        suggestions_rows = [[day, "all", "No changes suggested this week", "", "", "", "", "Info", model]]
+    else:
+        suggestions_rows = [[day, s.applies_to, s.title, s.change, s.evidence, s.confidence, s.risk, "New", model]
+                            for s in suggestions]
+    first = len(ws.col_values(1)) + 1
+    if first + len(suggestions_rows) - 1 > ws.row_count:
+        ws.add_rows(len(suggestions_rows) + 50)
+    # RAW: the text is stored as written, never parsed into numbers, dates or formulas
+    ws.update(values=suggestions_rows, range_name=f"A{first}:I{first + len(suggestions_rows) - 1}",
+              value_input_option="RAW")
+    return len(suggestions_rows)
 
 
 def check() -> str:
