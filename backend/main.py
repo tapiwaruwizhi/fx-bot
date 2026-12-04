@@ -150,18 +150,23 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(refresh_news(), refresh_calendar(), return_exceptions=True)
     await asyncio.gather(refresh_prices(), refresh_signals(), return_exceptions=True)
 
-    scheduler = AsyncIOScheduler()
+    # coalesce: after the PC sleeps, run a missed job once instead of skipping it or
+    # running it once per missed slot. APScheduler's default grace period is 1 s, so
+    # without these a sleep over 00:10 UTC silently skipped the daily review.
+    scheduler = AsyncIOScheduler(job_defaults={"coalesce": True, "misfire_grace_time": 60})
     scheduler.add_job(refresh_news, "interval", seconds=settings.news_refresh_secs)
     scheduler.add_job(refresh_prices, "interval", seconds=settings.prices_refresh_secs)
     scheduler.add_job(refresh_signals, "interval", seconds=settings.signals_refresh_secs)
     scheduler.add_job(refresh_calendar, "interval", seconds=settings.calendar_refresh_secs)
     if settings.mt5_enabled and settings.daily_review_enabled:
         # yesterday's review just after midnight UTC, and now in case it was missed
-        scheduler.add_job(daily_review, "cron", hour=0, minute=10, timezone="UTC")
+        scheduler.add_job(daily_review, "cron", hour=0, minute=10, timezone="UTC",
+                          misfire_grace_time=None)  # however late, still run it on waking
         asyncio.create_task(daily_review())
     if settings.mt5_enabled and settings.advisor_enabled:
         scheduler.add_job(weekly_advice, "cron", day_of_week=settings.advisor_day,
-                          hour=settings.advisor_hour_utc, minute=0, timezone="UTC")
+                          hour=settings.advisor_hour_utc, minute=0, timezone="UTC",
+                          misfire_grace_time=2 * 24 * 3600)  # up to 2 days late, e.g. PC asleep
     scheduler.start()
     try:
         yield
