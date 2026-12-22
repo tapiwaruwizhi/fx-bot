@@ -151,8 +151,8 @@ Results print as a table (sorted by profit; `<-` marks your current `.env` setti
 
 | Profile | Timeframe | Settings (meanrev) | Lots | Max open | Daily stop |
 |---|---|---|---|---|---|
-| `conservative` | H1 | 2.5 sd bands, only when ADX < 25, stop 3 x ATR | 0.01 | 2 | no new trades after 2 losers in a UTC day |
-| `neutral` | H1 | 2 sd bands, no ADX filter, stop 2 x ATR (the current live settings) | 0.01 | 3 | - |
+| `conservative` | H1 | 2.5 sd bands, only when ADX < 25, stop 3 x ATR | 0.02 | 4 | no new trades after 2 losers in a UTC day |
+| `neutral` | H1 | 2 sd bands, no ADX filter, stop 2 x ATR (the original meanrev rules) | 0.02 | 6 | - |
 | `aggressive` | M15 | 2 sd bands, no ADX filter, stop 3 x ATR | 0.03 | 6 | - |
 
 It prints each profile's results, its profit in equal time slices (`fold_profits`), and `profit/drawdown`, which is the fair comparison because the lot sizes differ. It then breaks each profile's trades down by session, weekday and UTC hour. A slot is marked `avoid` only if it lost money in both halves of the period, and `strong` only if it made money in both with profit factor 1.3 or more. Trade lists and timing tables are saved per profile. Add `--extra-spread 1` to see how each profile copes with higher costs.

@@ -236,6 +236,9 @@ def gather(days: int) -> dict:
                     "currency": account.get("currency")},
         "strategy": settings.strategy,
         "context": ["Strategy switched to meanrev on 2026-12-02; risk profiles went live on 2026-12-03.",
+                    "On 2026-12-22 conservative went from 0.01 lots and 2 open trades to 0.02 and 4, and "
+                    "neutral from 0.01 and 3 to 0.02 and 6. Earlier trades were at the old size, so compare "
+                    "win rate and profit factor across that date, not dollar amounts.",
                     "The AI news analyst went live on 2026-12-03 and only scores the market's reaction "
                     "two hours after a headline, so early weeks have few or no scored calls.",
                     "A profile with 0 trades may simply have had no setup: conservative needs a close "

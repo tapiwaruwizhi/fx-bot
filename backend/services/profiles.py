@@ -9,12 +9,16 @@ All three use meanrev, the only strategy that held up out of sample in the
 risk per trade and how many trades they hold at once:
 
   conservative  H1, wide bands (2.5 sd) and only when ADX < 25 (no trend),
-                a wide stop, 0.01 lots, at most 2 trades open, and no new
+                a wide stop, 0.02 lots, at most 4 trades open, and no new
                 trades for the rest of the UTC day after 2 losing trades.
-  neutral       What the live bot runs now: H1, 2 sd bands, no ADX filter,
-                stop 2 x ATR, 0.01 lots, at most 3 trades open.
+  neutral       The bot's original meanrev rules: H1, 2 sd bands, no ADX filter,
+                stop 2 x ATR, 0.02 lots, at most 6 trades open.
   aggressive    M15 (about 4x as many signals), 2 sd bands, stop 3 x ATR,
                 0.03 lots, at most 6 trades open, no daily stop.
+
+Together they can hold at most 0.38 lots, trades worth roughly 40% of the
+100k demo balance. Conservative and neutral were raised on 2026-12-22 from
+0.01 lots with 2 and 3 trades open; aggressive was left alone.
 """
 from __future__ import annotations
 
@@ -34,7 +38,8 @@ class Profile:
     rank_by_score: bool = False   # strongest signals get free slots first
     magic_offset: int = 0         # added to MT5_MAGIC when run live
     notes: str = field(default="", compare=False)
-    # Backtest results (2026-12-03, Jan to Dec 2026, no extra cost), used by the daily
+    # Backtest results (data to 2026-12-03, no extra cost; conservative and neutral
+    # re-run 2026-12-22 at their new sizes), used by the daily
     # review to spot live trading drifting away from what was tested
     expected_win_rate: float = field(default=0.0, compare=False)      # %
     expected_profit_factor: float = field(default=0.0, compare=False)
@@ -55,17 +60,17 @@ PROFILES: dict[str, Profile] = {
     "conservative": Profile(
         name="conservative", timeframe="H1",
         params=replace(_MEANREV, band_k=2.5, adx_max=25, mr_atr_sl=3.0),
-        volume=0.01, max_positions=2, max_daily_losses=2, rank_by_score=True, magic_offset=1,
+        volume=0.02, max_positions=4, max_daily_losses=2, rank_by_score=True, magic_offset=1,
         notes="fewer, stronger fades; stops for the day after 2 losers",
-        expected_win_rate=65.0, expected_profit_factor=1.57, expected_max_drawdown=36.57),
+        expected_win_rate=65.1, expected_profit_factor=1.54, expected_max_drawdown=74.63),
     # neutral keeps the bot's original magic number, so it carries on managing
     # trades opened before profiles were switched on
     "neutral": Profile(
         name="neutral", timeframe="H1",
         params=replace(_MEANREV, band_k=2.0, adx_max=100, mr_atr_sl=2.0),
-        volume=0.01, max_positions=3, magic_offset=0,
-        notes="the current live settings",
-        expected_win_rate=56.4, expected_profit_factor=1.50, expected_max_drawdown=67.51,
+        volume=0.02, max_positions=6, magic_offset=0,
+        notes="the original meanrev rules",
+        expected_win_rate=56.4, expected_profit_factor=1.47, expected_max_drawdown=203.55,
         live_since="2026-12-02T11:40:00+00:00"),  # bot restarted on meanrev
     "aggressive": Profile(
         name="aggressive", timeframe="M15",
