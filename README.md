@@ -31,6 +31,7 @@ fx-bot/
 │   │   ├── market_hours.py    trading window (weekend, first/last hours)
 │   │   └── performance.py     live trade stats
 │   ├── backtest.py            strategy comparison on MT5 history
+│   ├── close_trades.py        closes the bot's open trades on request
 │   ├── run_bot.py             unattended runner (logs to logs/)
 │   ├── requirements.txt
 │   └── .env.example
@@ -218,6 +219,16 @@ powershell -ExecutionPolicy Bypass -File scripts\install-startup.ps1 -Uninstall 
 ```
 
 Log: `backend\logs\bot-YYYY-MM-DD.log`. The task runs in your desktop session (MT5 needs one), so it starts when you log in, not at power-on.
+
+### Close trades yourself
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\sell.ps1           # close everything the bot holds
+powershell -ExecutionPolicy Bypass -File scripts\sell.ps1 EURUSD    # only this pair (or several)
+powershell -ExecutionPolicy Bypass -File scripts\sell.ps1 --list    # only show open trades
+```
+
+It shows each open trade with its current profit and asks before closing (`--yes` skips the question). Demo accounts only, and trades you opened yourself in MT5 are left alone. The bot keeps running and can open new trades on its next signal; stop it first with `stop-bot.ps1` if you don't want that.
 
 ### Frontend
 
