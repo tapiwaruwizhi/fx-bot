@@ -9,8 +9,11 @@ The MetaTrader5 package talks to one terminal through a global connection
 and is not thread-safe, so every call goes through `_lock`.
 """
 from __future__ import annotations
+import json
 import threading
+import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
@@ -113,23 +116,78 @@ def rates(pair: str, count: int = 300, timeframe: Optional[str] = None) -> pd.Da
     return df.rename(columns=str.capitalize)[["Open", "High", "Low", "Close"]]
 
 
+OFFSET_FILE = Path(__file__).resolve().parent.parent / "data" / "server_offset.json"
 _server_offset_hours: Optional[int] = None
+_offset_retry_at = 0.0
+
+
+def _load_offset() -> Optional[int]:
+    try:
+        return int(json.loads(OFFSET_FILE.read_text())["hours"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _measure_offset(t) -> Optional[int]:
+    """Whole hours between a tick's server time and UTC, or None if implausible."""
+    raw = t.time - time.time()
+    hours = round(raw / 3600)
+    return hours if abs(raw - hours * 3600) < 900 and abs(hours) <= 14 else None
+
+
+def feed_is_live(wait_secs: float = 3.0) -> bool:
+    """True once a new EURUSD tick arrives, i.e. the terminal is getting live
+    prices and not just showing the last one from before a sleep or weekend."""
+    first = tick(settings.fx_pairs[0]).time_msc
+    end = time.monotonic() + wait_secs
+    while time.monotonic() < end:
+        time.sleep(0.25)
+        if tick(settings.fx_pairs[0]).time_msc > first:
+            return True
+    return False
 
 
 def server_offset_hours() -> int:
-    """Hours the broker's server clock is ahead of UTC (MT5 bar and tick times
-    are server time). Measured from a fresh EURUSD tick; the last good value
-    is reused while the market is closed."""
-    global _server_offset_hours
-    import time as _time
+    """Hours the broker's server clock is ahead of UTC (MT5 bar, tick and deal
+    times are server time), measured from a EURUSD tick.
+
+    An old tick looks just like a different offset (one from 8 hours ago reads
+    as "8 hours behind"), so a new value is only believed once the price is seen
+    updating. Until then the last confirmed value is used; it is kept in
+    data/server_offset.json so it survives restarts."""
+    global _server_offset_hours, _offset_retry_at
+    if _server_offset_hours is None:
+        _server_offset_hours = _load_offset()
     try:
-        raw = tick(settings.fx_pairs[0]).time - _time.time()
-        hours = round(raw / 3600)
-        if abs(raw - hours * 3600) < 900:  # tick is fresh
-            _server_offset_hours = hours
+        hours = _measure_offset(tick(settings.fx_pairs[0]))
+        if hours is not None and hours != _server_offset_hours and time.monotonic() >= _offset_retry_at:
+            if feed_is_live():
+                hours = _measure_offset(tick(settings.fx_pairs[0]))
+                if hours is not None and hours != _server_offset_hours:
+                    print(f"[mt5] broker clock is UTC{hours:+d} (was {_server_offset_hours})")
+                    _server_offset_hours = hours
+                    OFFSET_FILE.parent.mkdir(exist_ok=True)
+                    OFFSET_FILE.write_text(json.dumps({"hours": hours}))
+            else:
+                _offset_retry_at = time.monotonic() + 60  # don't wait again on every call
     except Exception as e:
         print(f"[mt5] server offset check failed: {e}")
     return _server_offset_hours if _server_offset_hours is not None else 2
+
+
+def balance_at(when: datetime) -> Optional[float]:
+    """Account balance at a past UTC time: today's balance minus everything booked since."""
+    acc = account()
+    if not acc:
+        return None
+    cutoff = when + timedelta(hours=server_offset_hours())  # server time
+    with _lock:
+        deals = mt5.history_deals_get(cutoff - timedelta(days=1), datetime.now(timezone.utc) + timedelta(days=1))
+    if deals is None:
+        return None
+    later = sum(d.profit + d.swap + d.commission + getattr(d, "fee", 0.0)
+                for d in deals if d.time >= cutoff.timestamp())
+    return round(acc["balance"] - later, 2)
 
 
 def rates_utc(pair: str, count: int = 300, timeframe: Optional[str] = None) -> pd.DataFrame:

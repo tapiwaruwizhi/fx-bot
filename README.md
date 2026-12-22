@@ -171,7 +171,7 @@ Data caveats the backtest handles and reports:
 
 Just after midnight UTC the bot reviews the day before, one row per profile: trades closed, wins, losses, net profit and the account balance. It compares the last 30 days with the profile's backtest and adds a note when they drift apart: profit factor under 1, win rate 10+ points below the backtest, or a drawdown deeper than the backtest's worst, each with a suggested action. It only judges once a profile has 30 trades in the window, and it ignores trades opened before the profile went live (`live_since` in `services/profiles.py`). If the bot was off at midnight it catches up on the previous day at start-up; the balance is then the balance at that time.
 
-Rows go to `backend\logs\daily_results.csv`, and to the Google Sheet's "Daily Results" tab when it is set up (below). A day is never written twice, and rows that failed to upload are retried on the next run. `/api/review?day=2026-12-03` previews a day without saving it.
+Rows go to `backend\logs\daily_results.csv`, and to the Google Sheet's "Daily Results" tab when it is set up (below). Each run also looks back 30 days: it adds days missed while the PC or bot was off, corrects rows whose numbers have changed, and retries failed uploads. `/api/review?day=2026-12-03` previews a day without saving it.
 
 ### Google Sheets
 

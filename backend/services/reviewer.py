@@ -13,8 +13,12 @@ a short note with a suggested action, e.g.:
 
 Rows always go to logs/daily_results.csv. If GOOGLE_SHEET_ID and
 GOOGLE_SERVICE_ACCOUNT_FILE are set they are also written to the sheet's
-"Daily Results" tab (services/sheets.py). A day already recorded for a
-profile is never written twice.
+"Daily Results" tab (services/sheets.py).
+
+Every run also looks back RECHECK_DAYS days: it fills in days that were missed
+while the PC or bot was off, and corrects rows whose numbers have changed. That
+happens when the PC wakes from sleep and MT5 hasn't yet downloaded the trades
+the broker closed in the meantime.
 
 Without risk profiles (AUTO_TRADE_PROFILES empty) the single setup is
 reviewed as one row named after its strategy.
@@ -31,6 +35,7 @@ from services import mt5_client, profiles, sheets
 LOG = Path(__file__).resolve().parent.parent / "logs" / "daily_results.csv"
 COLUMNS = ["Date", "Profile", "Magic number", "Trades closed", "Wins", "Losses",
            "Win rate", "Net profit (USD)", "Balance at close (USD)", "Notes"]
+RECHECK_DAYS = 30
 MIN_TRADES_TO_JUDGE = 30  # fewer trades than this over 30 days says little either way
 
 
@@ -82,7 +87,8 @@ def review(day: date) -> list[list]:
     """Rows for `day` (UTC), one per book, in the sheet's column order."""
     if not mt5_client.connect():
         raise RuntimeError("MT5 not connected")
-    account = mt5_client.account() or {}
+    midnight = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1)
+    balance = mt5_client.balance_at(midnight)
     trades = mt5_client.bot_deals(days=(datetime.now(timezone.utc).date() - day).days + 31)
     start_30 = (day - timedelta(days=29)).isoformat()
     rows = []
@@ -93,48 +99,83 @@ def review(day: date) -> list[list]:
         d = _stats(on_day)
         rows.append([day.isoformat(), book["name"], book["magic"], d["n"], d["wins"], d["losses"],
                      None,  # win rate: the sheet works it out; left blank so its formula fills it
-                     d["net"], account.get("balance"), _notes(book, d, _stats(last_30))])
+                     d["net"], balance, _notes(book, d, _stats(last_30))])
     return rows
 
 
-def _recorded() -> set[tuple[str, str]]:
+def _load() -> dict[tuple[str, str], list]:
     if not LOG.exists():
-        return set()
+        return {}
     with LOG.open(newline="", encoding="utf-8") as f:
-        return {(r["Date"], r["Profile"]) for r in csv.DictReader(f)}
+        return {(r["Date"], r["Profile"]): [r[c] for c in COLUMNS] for r in csv.DictReader(f)}
+
+
+def _changed(old: list, new: list) -> bool:
+    """The recorded row is out of date. Fewer trades than before means MT5's
+    history is incomplete right now, so that never overwrites anything."""
+    if int(new[3]) < int(old[3]):
+        return False
+    if [int(x) for x in old[3:6]] != [int(x) for x in new[3:6]] or abs(float(old[7]) - float(new[7])) > 0.005:
+        return True
+    return new[8] is not None and (old[8] in ("", None) or abs(float(old[8]) - float(new[8])) > 0.005)
+
+
+def _save(rows: dict[tuple[str, str], list]) -> None:
+    order = {b["name"]: i for i, b in enumerate(_books())}
+    LOG.parent.mkdir(exist_ok=True)
+    tmp = LOG.with_suffix(".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(COLUMNS)
+        for key in sorted(rows, key=lambda k: (k[0], order.get(k[1], 99), k[1])):
+            w.writerow(["" if v is None else v for v in rows[key]])
+    tmp.replace(LOG)
 
 
 def run(day: date | None = None) -> list[list]:
-    """Review `day` (default: yesterday, UTC) and record rows not yet recorded."""
+    """Review `day`, or by default every day up to yesterday (UTC) that is
+    missing or out of date. Returns the rows written."""
     if not settings.daily_review_enabled:
         return []
-    day = day or (datetime.now(timezone.utc).date() - timedelta(days=1))
-    done = _recorded()
-    rows = [r for r in review(day) if (r[0], r[1]) not in done]
-    if rows:
-        LOG.parent.mkdir(exist_ok=True)
-        new_file = not LOG.exists()
-        with LOG.open("a", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            if new_file:
-                w.writerow(COLUMNS)
-            for r in rows:
-                w.writerow(["" if v is None else v for v in r])
-        for r in rows:
-            print(f"[review] {r[0]} {r[1]}: {r[3]} trades, net {r[7]:+.2f}. {r[9]}")
+    rows = _load()
+    yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
+    if day:
+        days = [day]
+    else:
+        first = min((date.fromisoformat(k[0]) for k in rows), default=yesterday)
+        first = max(first, yesterday - timedelta(days=RECHECK_DAYS))
+        days = [first + timedelta(days=i) for i in range((yesterday - first).days + 1)]
+    recorded_days = {k[0] for k in rows}
+    written = []
+    for d in days:
+        for r in review(d):
+            key = (r[0], r[1])
+            if key in rows:
+                if not _changed(rows[key], r):
+                    continue
+                what = "corrected"
+            elif r[0] in recorded_days and d != yesterday:
+                continue  # a profile added later: don't invent rows for days before it
+            else:
+                what = "added"
+            rows[key] = r
+            written.append(r)
+            print(f"[review] {what} {r[0]} {r[1]}: {r[3]} trades, net {r[7]:+.2f}. {r[9]}")
+    if written:
+        _save(rows)
     sync_sheet()
-    return rows
+    return written
 
 
 def sync_sheet() -> int:
-    """Copy every row of the CSV that the Google sheet doesn't have yet, so a
-    failed upload is retried next time. Returns the number of rows written."""
+    """Bring the Google sheet in line with the CSV, so a failed upload is retried
+    next time. Returns the number of rows added or corrected."""
     if not sheets.configured() or not LOG.exists():
         return 0
     with LOG.open(newline="", encoding="utf-8") as f:
         rows = [[r[c] for c in COLUMNS] for r in csv.DictReader(f)]
     try:
-        n = sheets.append_daily_results(rows)
+        n = sheets.sync_daily_results(rows)
         if n:
             print(f"[review] wrote {n} rows to Google Sheets")
         return n

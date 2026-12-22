@@ -47,20 +47,41 @@ def service_account_email() -> str:
     return json.loads(_key_path().read_text(encoding="utf-8")).get("client_email", "")
 
 
-def append_daily_results(rows: list[list]) -> int:
-    """Add rows to the Daily Results tab, skipping (date, profile) pairs that
-    are already there. Returns the number of rows written."""
+def _num(v) -> float:
+    return float(v) if v not in ("", None) else 0.0
+
+
+def sync_daily_results(rows: list[list]) -> int:
+    """Add rows the Daily Results tab doesn't have and correct rows whose
+    numbers differ, keeping the tab in date order. Rows only in the sheet are
+    kept. Returns the number of rows added or corrected."""
     ws = _sheet().worksheet(DAILY_TAB)
-    existing = ws.get("A2:B")
-    have = {(r[0], r[1]) for r in existing if len(r) >= 2}
-    new = [list(r) for r in rows if (str(r[0]), str(r[1])) not in have]
-    if not new:
+    keys = ws.get("A2:B")                                           # dates as shown
+    raw = ws.get("A2:J", value_render_option="UNFORMATTED_VALUE")   # numbers unrounded
+    table: dict[tuple[str, str], list] = {}
+    for k, r in zip(keys, raw):
+        if len(k) < 2:
+            continue
+        r = list(r) + [""] * (10 - len(r))
+        table[(k[0], k[1])] = [k[0]] + r[1:]
+    changed = 0
+    for r in rows:
+        key, old = (str(r[0]), str(r[1])), table.get((str(r[0]), str(r[1])))
+        if old and all(abs(_num(old[i]) - _num(r[i])) < 0.005 for i in (3, 4, 5, 7, 8)):
+            continue
+        table[key] = list(r)
+        changed += 1
+    if not changed:
         return 0
-    for r in new:
+    rank = {str(r[1]): i for i, r in reversed(list(enumerate(rows)))}  # profiles in the order first seen
+    ordered = sorted(table, key=lambda k: (k[0], rank.get(k[1], 999), k[1]))
+    out = []
+    for k in ordered:
+        r = list(table[k])
         r[WIN_RATE_COL] = None  # null = leave the cell alone, so the column formula fills it
-    first = len(ws.col_values(1)) + 1
-    ws.update(values=new, range_name=f"A{first}:J{first + len(new) - 1}", value_input_option="USER_ENTERED")
-    return len(new)
+        out.append(r)
+    ws.update(values=out, range_name=f"A2:J{len(out) + 1}", value_input_option="USER_ENTERED")
+    return changed
 
 
 def append_suggestions(day: str, model: str, suggestions: list) -> int:

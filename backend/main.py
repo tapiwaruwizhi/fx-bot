@@ -117,6 +117,15 @@ async def refresh_signals() -> None:
 
 async def daily_review() -> None:
     try:
+        # Just after waking from sleep MT5 is still reconnecting and lacks the trades closed
+        # meanwhile. Give it up to 2 minutes; anything still missing is corrected next run.
+        for _ in range(12):
+            if await asyncio.to_thread(mt5_client.feed_is_live, 5):
+                await asyncio.sleep(10)
+                break
+            if not market_hours.is_open():
+                break
+            await asyncio.sleep(5)
         await asyncio.to_thread(reviewer.run)
     except Exception as e:
         print(f"[review] failed: {type(e).__name__} {e}")
