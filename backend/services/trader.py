@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from config import settings
-from services import market_hours, mt5_client, news_guard, profiles, strategies
+from services import market_hours, mt5_client, news_guard, pause, profiles, strategies
 
 # (magic, pair) -> bar time of the signal last acted on (event strategies only)
 _acted_on: dict[tuple[int, str], object] = {}
@@ -176,7 +176,12 @@ def run(decisions: dict[str, dict]) -> list[dict]:
         print("[trader] REFUSING to trade: connected account is not a demo account")
         return []
 
-    allowed, reason = market_hours.trading_window()
+    if not mt5_client.feed_is_live(5):
+        # e.g. the PC just woke and MT5 is still reconnecting: the prices are old
+        print("[trader] waiting for live prices")
+        return []
+
+    allowed, reason = pause.trading_window()
     use_profiles = bool(profiles.active())
     actions: list[dict] = []
     for book in books():

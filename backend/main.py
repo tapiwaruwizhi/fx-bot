@@ -31,7 +31,7 @@ from services.prices import fetch_prices
 from services import signals as signals_service
 from services.signals import generate_signals
 from services.calendar import fetch_calendar
-from services import (advisor, emailer, market_hours, mt5_client, news_ai, news_guard, performance, profiles, reviewer, sentiment,
+from services import (advisor, emailer, market_hours, mt5_client, news_ai, news_guard, pause, performance, profiles, reviewer, sentiment,
                       sheets, trader)
 
 
@@ -226,7 +226,7 @@ def health() -> dict:
 
 
 def _trading_window() -> dict:
-    allowed, reason = market_hours.trading_window()
+    allowed, reason = pause.trading_window()
     return {"allowed": allowed, "reason": reason}
 
 

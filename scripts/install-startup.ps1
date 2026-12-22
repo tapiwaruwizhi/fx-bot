@@ -1,6 +1,7 @@
 <#
   Registers a scheduled task "FX Bot" that runs scripts\start-bot.ps1
-  1 minute after you log in to Windows.
+  1 minute after you log in to Windows, and 1 minute after the PC wakes from
+  sleep if the bot isn't already running.
 
   Install:    powershell -ExecutionPolicy Bypass -File scripts\install-startup.ps1
   Start now:  powershell -ExecutionPolicy Bypass -File scripts\install-startup.ps1 -StartNow
@@ -28,6 +29,14 @@ $action = New-ScheduledTaskAction -Execute "powershell.exe" `
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
 $trigger.Delay = "PT1M"   # give Windows a minute to settle after login
 
+# Also on waking from sleep, in case the bot has stopped. If it is still running,
+# the task does nothing (IgnoreNew, and start-bot.ps1 allows one launcher only).
+$class = Get-CimClass -Namespace Root/Microsoft/Windows/TaskScheduler -ClassName MSFT_TaskEventTrigger
+$wake = New-CimInstance -CimClass $class -ClientOnly
+$wake.Enabled = $true
+$wake.Delay = "PT1M"
+$wake.Subscription = "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]</Select></Query></QueryList>"
+
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
@@ -40,11 +49,11 @@ $settings = New-ScheduledTaskSettingsSet `
 # Interactive = runs in your desktop session, which the MT5 terminal needs
 $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
 
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($trigger, $wake) `
     -Settings $settings -Principal $principal -Force `
-    -Description "Starts MT5 and the FX bot backend at logon" | Out-Null
+    -Description "Starts MT5 and the FX bot backend at logon and on wake" -ErrorAction Stop | Out-Null
 
-Write-Host "Installed scheduled task '$TaskName' (runs at logon for $User)."
+Write-Host "Installed scheduled task '$TaskName' (runs at logon and on wake for $User)."
 
 if ($StartNow) {
     Start-ScheduledTask -TaskName $TaskName

@@ -28,6 +28,7 @@ fx-bot/
 │   │   ├── calendar.py        ForexFactory weekly economic calendar
 │   │   ├── mt5_client.py      MetaTrader 5 connection, rates, orders
 │   │   ├── trader.py          strategy decisions -> demo-only MT5 orders
+│   │   ├── pause.py           overnight pause (sell.ps1 --night)
 │   │   ├── market_hours.py    trading window (weekend, first/last hours)
 │   │   └── performance.py     live trade stats
 │   ├── backtest.py            strategy comparison on MT5 history
@@ -210,7 +211,7 @@ To run it now: `cd backend` then `.venv\Scripts\python -m services.advisor` (add
 
 ### Run at Windows logon
 
-`scripts\install-startup.ps1` registers a scheduled task, "FX Bot", that runs `scripts\start-bot.ps1` one minute after you log in. The launcher opens the MT5 terminal (from `MT5_PATH`) if it isn't running, waits 30 s for it to log in, then runs the backend via `backend\run_bot.py` on `http://127.0.0.1:8000` and restarts it if it stops.
+`scripts\install-startup.ps1` registers a scheduled task, "FX Bot", that runs `scripts\start-bot.ps1` one minute after you log in, and one minute after the PC wakes from sleep if the bot isn't already running (so a bot you stopped with `stop-bot.ps1` comes back on the next wake or login; `-Uninstall` prevents that). The launcher opens the MT5 terminal (from `MT5_PATH`) if it isn't running, waits 30 s for it to log in, then runs the backend via `backend\run_bot.py` on `http://127.0.0.1:8000` and restarts it if it stops.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install-startup.ps1 -StartNow   # install + start now
@@ -228,7 +229,17 @@ powershell -ExecutionPolicy Bypass -File scripts\sell.ps1 EURUSD    # only this 
 powershell -ExecutionPolicy Bypass -File scripts\sell.ps1 --list    # only show open trades
 ```
 
-It shows each open trade with its current profit and asks before closing (`--yes` skips the question). Demo accounts only, and trades you opened yourself in MT5 are left alone. The bot keeps running and can open new trades on its next signal; stop it first with `stop-bot.ps1` if you don't want that.
+It shows each open trade with its current profit and asks before closing (`--yes` skips the question). Demo accounts only, and trades you opened yourself in MT5 are left alone. The bot keeps running and can open new trades on its next signal; use `--night` if you don't want that.
+
+At bedtime:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\sell.ps1 --night         # close everything, no new trades until 06:00
+powershell -ExecutionPolicy Bypass -File scripts\sell.ps1 --night 07:30   # the same, until 07:30
+powershell -ExecutionPolicy Bypass -File scripts\sell.ps1 --resume        # changed your mind: trade again now
+```
+
+Then let the PC sleep. Once that time has passed the bot trades again by itself, as soon as the PC is awake and MT5 has live prices. Waking the PC earlier doesn't restart trading. `/health` shows the pause under `trading_window`.
 
 ### Frontend
 
